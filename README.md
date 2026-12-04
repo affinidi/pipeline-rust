@@ -77,7 +77,7 @@ jobs:
 
 | Input | Default | What it does |
 |---|---|---|
-| `languages` | `["actions", "rust"]` | JSON list of languages, one job each. Only languages that need no build work: `actions`, `javascript-typescript`, `python`, `ruby`, `rust`. A language with no source in the repository fails its job. |
+| `languages` | `["actions", "rust"]` | JSON list of languages, one job each, such as `actions`, `javascript-typescript`, `python` or `rust`. Jobs run without a build, so use only languages that support [build mode `none`](https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages#codeql-build-modes). A language with no source in the repository fails its job. |
 | `runs-on` | `ubuntu-24.04` | Runner for the analysis jobs. |
 | `timeout-minutes` | `120` | Per-language job timeout. Raise it if the Rust job comes close. |
 
@@ -88,6 +88,9 @@ Before you adopt it:
 - Nothing runs on PRs, so remove any ruleset rule that waits for CodeQL on a
   PR: `Analyze (...)` required status checks and the **Require code scanning
   results** (`code_scanning`) rule. Either blocks every PR otherwise.
+- Grant all three job permissions shown above, even on a public repository:
+  CodeQL itself needs `actions: read` only on private ones, but the called job
+  requests it, and a caller can't grant less than a called job asks for.
 - The check runs are named `codeql / Analyze (<language>)`.
 
 ## Linux release binaries
