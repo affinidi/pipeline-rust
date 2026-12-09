@@ -66,6 +66,8 @@ on:
       RELEASE_BOT_PRIVATE_KEY:
         description: private key of that GitHub App
         required: false
+# Deny by default: each job asks for what it needs.
+permissions: {}
 jobs:
   rust-scan:
     uses: affinidi/pipeline-security/.github/workflows/rust-scanner.yml@150fb792fd9533bd7599fec40d7f0f6a09325228 # affinidi/pipeline-security#25 head, 2026-11-25
@@ -87,6 +89,12 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
+    # The release job uploads exactly these crates, from exactly this commit.
+    # Both come from the plan step, which builds nothing: build scripts run
+    # only in the later build step, so they cannot change these outputs.
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      crates: ${{ steps.plan.outputs.crates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,12 +118,21 @@ jobs:
       # CARGO_BUILD_JOBS.
       - name: Limit build parallelism
         if: ${{ inputs.build-jobs > 0 }}
-        run: echo "CARGO_BUILD_JOBS=${{ inputs.build-jobs }}" >> "${GITHUB_ENV}"
+        env:
+          BUILD_JOBS: ${{ inputs.build-jobs }}
+        run: |
+          [[ "${BUILD_JOBS}" =~ ^[0-9]+$ ]] || { echo "::error::build-jobs must be a whole number"; exit 1; }
+          echo "CARGO_BUILD_JOBS=${BUILD_JOBS}" >> "${GITHUB_ENV}"
 
       # The crates the release job may upload: every publishable crate whose
-      # local version is newer than crates.io. One `cargo package` builds them
-      # together, resolving new sibling versions locally, not from crates.io.
-      - name: Verify-build the crates to publish
+      # local version is newer than crates.io. Nothing here builds or runs
+      # crate code (RUSTC=/bin/false, no wrapper).
+      - name: Plan the crates to verify and publish
+        id: plan
+        env:
+          RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
         run: |
           set -euo pipefail
           published_version() {
@@ -132,22 +149,37 @@ jobs:
           }
           version_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
 
-          queue=()
+          names=()
           while IFS=$'\t' read -r name version; do
             rv="$(published_version "$name")"
             if [ -n "$rv" ] && ! version_gt "$version" "$rv"; then
               echo "skip   $name ($version <= crates.io $rv)"
             else
               echo "verify $name ($version; crates.io ${rv:-<new>})"
-              queue+=(-p "$name")
+              names+=("$name")
             fi
           done < <(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
 
-          if [ "${#queue[@]}" -eq 0 ]; then
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "crates=${names[*]}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # One `cargo package` builds them together, resolving new sibling
+      # versions locally, not from crates.io.
+      - name: Verify-build the crates to publish
+        env:
+          CRATES: ${{ steps.plan.outputs.crates }}
+        run: |
+          set -euo pipefail
+          read -ra names <<< "${CRATES}"
+          if [ "${#names[@]}" -eq 0 ]; then
             echo "Nothing to verify: every publishable crate is already at its registry version."
             exit 0
           fi
+          queue=()
+          for name in "${names[@]}"; do queue+=(-p "$name"); done
           cargo package "${queue[@]}"
 
   # Nothing in this job compiles. It holds the crates.io identity (`id-token:
@@ -178,11 +210,23 @@ jobs:
           app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
 
+      # The bot token is not left in .git/config: only the tag push gets it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
           ref: ${{ github.head_ref }}
+          persist-credentials: false
+
+      - name: Check this is the commit the verify job built
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          head="$(git rev-parse HEAD)"
+          if [ -z "${VERIFIED_SHA}" ] || [ "${head}" != "${VERIFIED_SHA}" ]; then
+            echo "::error::checked out ${head}, but the verify job built ${VERIFIED_SHA:-nothing}; the branch moved, re-run the release"
+            exit 1
+          fi
 
       - name: configure git
         run: |
@@ -227,57 +271,58 @@ jobs:
       # This step compares the local manifest version against the registry
       # for every publishable crate, builds an `--exclude` list for matches,
       # and signals when nothing is left to publish.
-      - name: Plan workspace publish (skip already-published crates)
+      - name: Plan workspace publish (only the crates the verify job built)
         id: workspace-publish-plan
         if: ${{ (github.ref == 'refs/heads/main' || inputs.release_dry_run) && inputs.workspace_publish }}
-        # No RUSTC=/bin/false here: `cargo info` runs `rustc -vV` and would
-        # fail, which this step reads as "not published". It builds nothing.
+        # Publish exactly what the verify job built: every other publishable
+        # crate is excluded. No `cargo info` here: it runs rustc, and with it
+        # any rustc-wrapper the checked-out branch configures.
+        env:
+          RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          DEBUG: ${{ inputs.release_debug }}
+          VERIFIED_CRATES: ${{ needs.verify.outputs.crates }}
         run: |
           set -euo pipefail
-          debug="${{ inputs.release_debug }}"
+          read -ra verified <<< "${VERIFIED_CRATES}"
           exclude_args=""
           skipped=()
           publishable=()
 
           while IFS=$'\t' read -r name version; do
-              remote_version=""
-              if info_output=$(cargo info --registry crates-io --color never "${name}" 2>/dev/null); then
-                  remote_version=$(printf '%s\n' "${info_output}" | awk '/^version:/ { print $2; exit }')
-              fi
-
-              if [[ "${debug}" == "true" ]]
-              then
-                  echo "  ${name}: local=${version} remote=${remote_version:-<not published>}"
-              fi
-
-              if [[ -n "${remote_version}" && "${remote_version}" == "${version}" ]]
-              then
-                  exclude_args+=" --exclude ${name}"
-                  skipped+=("${name}@${version}")
-              else
-                  publishable+=("${name}@${version}")
-              fi
+            built=false
+            for v in "${verified[@]}"; do [[ "$v" == "$name" ]] && built=true; done
+            if [[ "${DEBUG}" == "true" ]]; then
+              echo "  ${name}@${version}: built by verify=${built}"
+            fi
+            if [[ "${built}" == "true" ]]; then
+              publishable+=("${name}@${version}")
+            else
+              exclude_args+=" --exclude ${name}"
+              skipped+=("${name}@${version}")
+            fi
           done < <(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
+            | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
 
           echo ""
           echo "=== Workspace publish plan ==="
           if [[ ${#publishable[@]} -gt 0 ]]
           then
-              echo "Will publish (${#publishable[@]}):"
-              printf '  - %s\n' "${publishable[@]}"
+            echo "Will publish (${#publishable[@]}):"
+            printf '  - %s\n' "${publishable[@]}"
           else
-              echo "Nothing to publish — every publishable workspace crate is already at its registry version."
+            echo "Nothing to publish: the verify job built no crate."
           fi
           if [[ ${#skipped[@]} -gt 0 ]]
           then
-              echo "Already on crates.io, skipping (${#skipped[@]}):"
-              printf '  - %s\n' "${skipped[@]}"
+            echo "Not built by the verify job (already on crates.io, or not newer), skipping (${#skipped[@]}):"
+            printf '  - %s\n' "${skipped[@]}"
           fi
 
           {
-              echo "exclude_args=${exclude_args}"
-              echo "publishable_count=${#publishable[@]}"
+            echo "exclude_args=${exclude_args}"
+            echo "publishable_count=${#publishable[@]}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Publish workspace
@@ -285,15 +330,26 @@ jobs:
         # Branches always dry-run: only a real push to main publishes for real.
         # --no-verify: the verify job built these crates; here cargo only
         # packages and uploads, so no dependency build script sees the token.
-        run: cargo publish --workspace --no-verify${{ steps.workspace-publish-plan.outputs.exclude_args }}${{ (inputs.release_dry_run || github.ref != 'refs/heads/main') && ' --dry-run' || '' }}
         env:
           RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          EXCLUDE_ARGS: ${{ steps.workspace-publish-plan.outputs.exclude_args }}
+          FORCE_DRY_RUN: ${{ inputs.release_dry_run || github.ref != 'refs/heads/main' }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          read -ra exclude <<< "${EXCLUDE_ARGS}"
+          dry=()
+          [ "${FORCE_DRY_RUN}" = "true" ] && dry=(--dry-run)
+          cargo publish --workspace --no-verify "${exclude[@]}" "${dry[@]}"
 
       - name: Tag published crates
         if: ${{ github.ref == 'refs/heads/main' && inputs.workspace_publish && !inputs.release_dry_run }}
         env:
           RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
         run: |
           for pkg in $(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.publish != []) | "\(.name)@\(.version)"'); do
@@ -334,8 +390,11 @@ jobs:
         if: ${{ (github.ref == 'refs/heads/main' || inputs.release_dry_run) && !inputs.workspace_publish }}
         env:
           RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
           DEBUG: ${{ inputs.release_debug }}
           MAX_RETRIES: ${{ inputs.release_max_retries }}
+          VERIFIED_CRATES: ${{ needs.verify.outputs.crates }}
           # Branches never publish for real — only a push to main with
           # release_dry_run=false does.
           FORCE_DRY_RUN: ${{ inputs.release_dry_run || github.ref != 'refs/heads/main' }}
@@ -425,12 +484,18 @@ jobs:
           done < <(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
 
-          # Version-gate: queue only crates whose local version is strictly newer.
+          # Version-gate: queue only crates whose local version is strictly
+          # newer, and only crates the verify job built.
+          read -ra verified <<< "${VERIFIED_CRATES}"
           todo=()
           for name in "${!ver[@]}"; do
             lv="${ver[$name]}"
             rv="$(published_version "$name")"
-            if [ -n "$rv" ] && ! version_gt "$lv" "$rv"; then
+            built=false
+            for v in "${verified[@]}"; do [ "$v" = "$name" ] && built=true; done
+            if [ "$built" != "true" ]; then
+              echo "skip   $name (not built by the verify job)"
+            elif [ -n "$rv" ] && ! version_gt "$lv" "$rv"; then
               echo "skip   $name ($lv <= crates.io $rv)"
             else
               echo "queue  $name ($lv; crates.io ${rv:-<new>})"
@@ -494,7 +559,12 @@ jobs:
       # even though an earlier step exited non-zero.
       - name: Push Tags
         if: ${{ always() && github.ref == 'refs/heads/main' && !inputs.release_dry_run }}
-        run: git push --follow-tags
+        env:
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push --follow-tags
 
       - name: Check disk usage
         run: df -h
