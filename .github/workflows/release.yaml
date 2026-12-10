@@ -39,6 +39,7 @@ on:
         type: boolean
         default: false
       runs-on:
+        description: "Runner for the verify job. The publish job always runs on ubuntu-24.04."
         required: false
         type: string
         default: ubuntu-24.04
@@ -66,6 +67,8 @@ on:
       RELEASE_BOT_PRIVATE_KEY:
         description: private key of that GitHub App
         required: false
+# Deny by default: each job asks for what it needs.
+permissions: {}
 jobs:
   rust-scan:
     uses: affinidi/pipeline-security/.github/workflows/rust-scanner.yml@150fb792fd9533bd7599fec40d7f0f6a09325228 # affinidi/pipeline-security#25 head, 2026-11-25
@@ -79,40 +82,28 @@ jobs:
       SNYK_SCANNER_REGION: ${{ secrets.SNYK_SCANNER_REGION }}
       SNYK_GLOBAL_POLICY: ${{ secrets.SNYK_GLOBAL_POLICY }}
 
-  release:
+  # Builds every crate the release job may upload. Dependency build scripts
+  # run here, so this job has no environment, no id-token, no secrets and no
+  # persisted token: nothing in it can mint a crates.io token or push.
+  verify:
     needs: [rust-scan]
     runs-on: ${{ inputs.runs-on }}
-    environment: "release"
     permissions:
-      id-token: write  # required for OIDC trusted publishing
-      contents: write
+      contents: read
+    # The release job uploads exactly these crates, from exactly this commit.
+    # Both come from the plan step, which builds nothing. A build script that
+    # owns this VM could still forge them, but `crates` is only an equality
+    # filter on workspace crates of this commit, and `sha` can only fail the
+    # release's commit check.
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      crates: ${{ steps.plan.outputs.crates }}
     steps:
-      # - name: Free Disk Space (Ubuntu)
-      #   uses: insightsengineering/disk-space-reclaimer@v1
-      #   with:
-      #     tools-cache: true
-
-      # https://github.com/actions/create-github-app-token
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: app-token
-        with:
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
-          # app-id: ${{ vars.RELEASE_BOT_APP_ID }}
-          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
           ref: ${{ github.head_ref }}
-
-      - name: configure git
-        run: |
-          echo "GITHUB_ACTOR=${GITHUB_ACTOR}"
-          git config user.name "${GITHUB_ACTOR}"
-          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          persist-credentials: false
 
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
@@ -126,18 +117,183 @@ jobs:
 
       # Fewer parallel rustc processes trade speed for peak memory: verifying a
       # large crate at full parallelism can exhaust the runner, which is then
-      # killed (exit 143) mid-publish. Only exported when set, as cargo rejects
-      # an empty CARGO_BUILD_JOBS.
+      # killed (exit 143). Only exported when set, as cargo rejects an empty
+      # CARGO_BUILD_JOBS.
       - name: Limit build parallelism
         if: ${{ inputs.build-jobs > 0 }}
-        run: echo "CARGO_BUILD_JOBS=${{ inputs.build-jobs }}" >> "${GITHUB_ENV}"
+        env:
+          BUILD_JOBS: ${{ inputs.build-jobs }}
+        run: |
+          [[ "${BUILD_JOBS}" =~ ^[0-9]+$ ]] || { echo "::error::build-jobs must be a whole number"; exit 1; }
+          echo "CARGO_BUILD_JOBS=${BUILD_JOBS}" >> "${GITHUB_ENV}"
 
-      # NOTE: no unconditional `cargo build --release` here. A full-workspace
-      # build at release time is slow and couples every crate's fate together
-      # (one unrelated broken crate fails the whole release before anything
-      # publishes). Full-workspace compile/verify is gated on PRs by the checks
-      # workflow (verifyPublish: true); at release time each crate is verified
-      # in isolation by its own `cargo publish -p` below.
+      # The crates the release job may upload: every publishable crate whose
+      # local version is newer than crates.io. Nothing here builds or runs
+      # crate code (RUSTC=/bin/false, no wrapper).
+      - name: Plan the crates to verify and publish
+        id: plan
+        env:
+          RUSTC: /bin/false
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+        run: |
+          set -euo pipefail
+          # Latest non-yanked version on crates.io, from the sparse index. HTTP
+          # 404 means never published (prints nothing); any other failure stops
+          # the step rather than passing the crate off as new.
+          published_version() {
+            local n="${1,,}" p code tmp
+            case "${#n}" in
+              1) p="1/$n" ;;
+              2) p="2/$n" ;;
+              3) p="3/${n:0:1}/$n" ;;
+              *) p="${n:0:2}/${n:2:2}/$n" ;;
+            esac
+            tmp="$(mktemp)"
+            code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
+            case "$code" in
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              404) ;;
+              *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
+            esac
+            rm -f "$tmp"
+          }
+          # Semver order for sort -V: with "-" turned into "~", a pre-release
+          # (1.0.0-rc.1) sorts below its release (1.0.0). Build metadata is
+          # ignored, as semver says. Kept identical in every job: see
+          # scripts/release-helpers/test_version_helpers.py.
+          version_gt() {
+            local tilde='~' a="${1%%+*}" b="${2%%+*}"
+            a="${a/-/$tilde}"
+            b="${b/-/$tilde}"
+            [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+          }
+
+          meta="$(cargo metadata --no-deps --format-version 1)"
+
+          names=()
+          while IFS=$'\t' read -r name version; do
+            rv="$(published_version "$name")"
+            if [ -n "$rv" ] && ! version_gt "$version" "$rv"; then
+              echo "skip   $name ($version <= crates.io $rv)"
+            else
+              echo "verify $name ($version; crates.io ${rv:-<new>})"
+              names+=("$name")
+            fi
+          done < <(jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv' <<< "$meta")
+
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "crates=${names[*]}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # One `cargo package` builds them together, resolving new sibling
+      # versions locally, not from crates.io. So a crate that fails to build
+      # stops the whole release (all or nothing): fix it, then release again.
+      # A committed Cargo.lock is used as is (--locked).
+      - name: Verify-build the crates to publish
+        env:
+          CRATES: ${{ steps.plan.outputs.crates }}
+        run: |
+          set -euo pipefail
+          read -ra names <<< "${CRATES}"
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "Nothing to verify: every publishable crate is already at its registry version."
+            exit 0
+          fi
+          queue=()
+          for name in "${names[@]}"; do queue+=(-p "$name"); done
+          locked=()
+          [ -f Cargo.lock ] && locked=(--locked)
+          cargo package "${locked[@]}" "${queue[@]}"
+
+  # Nothing in this job compiles. It holds the crates.io identity (`id-token:
+  # write`, which any step can turn into a crates.io token) and the release
+  # bot's token, so a dependency build script must never run here. The verify
+  # job builds every crate first; this job uploads with --no-verify. Its cargo
+  # steps get a rustc that answers only version queries, no wrapper, a pinned
+  # toolchain and no project credential provider, so nothing from the
+  # checked-out tree runs and an accidental build fails instead.
+  release:
+    needs: [rust-scan, verify]
+    # Always a fresh GitHub-hosted runner: on a reused runner, files a build
+    # script left behind in verify could run here. `runs-on` sizes verify only.
+    runs-on: ubuntu-24.04
+    environment: "release"
+    permissions:
+      id-token: write  # required for OIDC trusted publishing
+      contents: read   # the tag push uses the bot token, not GITHUB_TOKEN
+    steps:
+      # - name: Free Disk Space (Ubuntu)
+      #   uses: insightsengineering/disk-space-reclaimer@v1
+      #   with:
+      #     tools-cache: true
+
+      # https://github.com/actions/create-github-app-token
+      # Only a real release pushes tags, so only a real release mints the bot
+      # token, and only with contents: write.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        if: ${{ github.ref == 'refs/heads/main' && !inputs.release_dry_run }}
+        with:
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          # app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+
+      # The bot token is not left in .git/config: only the tag push gets it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token || github.token }}
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+          persist-credentials: false
+
+      - name: Check this is the commit the verify job built
+        id: commit-check
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          head="$(git rev-parse HEAD)"
+          if [ -z "${VERIFIED_SHA}" ] || [ "${head}" != "${VERIFIED_SHA}" ]; then
+            echo "::error::checked out ${head}, but the verify job built ${VERIFIED_SHA:-nothing}; the branch moved: re-run all jobs, not only the failed one"
+            exit 1
+          fi
+
+      - name: configure git
+        run: |
+          echo "GITHUB_ACTOR=${GITHUB_ACTOR}"
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          rustflags: ${{ inputs.rustflags }}
+          override: true
+          # No build here, so no build cache: and a release job must not
+          # restore a cache other jobs wrote.
+          cache: false
+
+      # No build dependencies and no CARGO_BUILD_JOBS here: this job compiles
+      # nothing. The verify job builds each crate before anything uploads.
+
+      # Cargo may still ask rustc for its version (MSRV-aware resolution, the
+      # default from edition 2024): this rustc answers that and refuses anything
+      # else, so an accidental build fails before any build script runs.
+      - name: Let cargo ask rustc its version, and nothing else
+        run: |
+          shim="${RUNNER_TEMP}/rustc-version-only"
+          cat > "${shim}" <<'SHIM'
+          #!/bin/sh
+          case "$*" in
+            -vV|-V|--version|"--version --verbose") exec rustc "$@" ;;
+            *) echo "rustc refused: nothing compiles in the release job ($*)" >&2; exit 1 ;;
+          esac
+          SHIM
+          chmod +x "${shim}"
 
       # Workspace path only: the per-crate path mints its own token per crate.
       - name: Authenticate to crates.io (OIDC trusted publishing)
@@ -159,74 +315,147 @@ jobs:
 
       # --- workspace publish path (cargo publish --workspace) ---
       # `cargo publish --workspace` errors on the first crate whose current
-      # version is already on crates.io instead of skipping it, which blocks
-      # targeted patch releases that only bump a subset of workspace members.
-      # This step compares the local manifest version against the registry
-      # for every publishable crate, builds an `--exclude` list for matches,
-      # and signals when nothing is left to publish.
-      - name: Plan workspace publish (skip already-published crates)
+      # version is already on crates.io instead of skipping it. The plan step
+      # excludes every crate the verify job did not build, and every built
+      # crate crates.io already has at this version or later (an earlier
+      # attempt that failed partway uploaded it), then signals when nothing is
+      # left to publish.
+      - name: Plan workspace publish (only the crates the verify job built)
         id: workspace-publish-plan
         if: ${{ (github.ref == 'refs/heads/main' || inputs.release_dry_run) && inputs.workspace_publish }}
+        # Publish exactly what the verify job built: every other publishable
+        # crate is excluded. No `cargo info` here: it runs rustc, and with it
+        # any rustc-wrapper the checked-out branch configures.
+        env:
+          RUSTC: ${{ runner.temp }}/rustc-version-only
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
+          CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+          DEBUG: ${{ inputs.release_debug }}
+          VERIFIED_CRATES: ${{ needs.verify.outputs.crates }}
         run: |
           set -euo pipefail
-          debug="${{ inputs.release_debug }}"
+          read -ra verified <<< "${VERIFIED_CRATES}"
           exclude_args=""
           skipped=()
           publishable=()
+          # Latest non-yanked version on crates.io, from the sparse index. HTTP
+          # 404 means never published (prints nothing); any other failure stops
+          # the step rather than passing the crate off as new.
+          published_version() {
+            local n="${1,,}" p code tmp
+            case "${#n}" in
+              1) p="1/$n" ;;
+              2) p="2/$n" ;;
+              3) p="3/${n:0:1}/$n" ;;
+              *) p="${n:0:2}/${n:2:2}/$n" ;;
+            esac
+            tmp="$(mktemp)"
+            code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
+            case "$code" in
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              404) ;;
+              *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
+            esac
+            rm -f "$tmp"
+          }
+          # Semver order for sort -V: with "-" turned into "~", a pre-release
+          # (1.0.0-rc.1) sorts below its release (1.0.0). Build metadata is
+          # ignored, as semver says. Kept identical in every job: see
+          # scripts/release-helpers/test_version_helpers.py.
+          version_gt() {
+            local tilde='~' a="${1%%+*}" b="${2%%+*}"
+            a="${a/-/$tilde}"
+            b="${b/-/$tilde}"
+            [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+          }
+          meta="$(cargo metadata --no-deps --format-version 1)"
 
           while IFS=$'\t' read -r name version; do
-              remote_version=""
-              if info_output=$(cargo info --registry crates-io --color never "${name}" 2>/dev/null); then
-                  remote_version=$(printf '%s\n' "${info_output}" | awk '/^version:/ { print $2; exit }')
+            built=false
+            for v in "${verified[@]}"; do [[ "$v" == "$name" ]] && built=true; done
+            reason=""
+            if [[ "${built}" != "true" ]]; then
+              reason="not built by the verify job"
+            else
+              # On crates.io at this version or later: an earlier attempt that
+              # failed partway uploaded it. Skip it, so re-running the failed
+              # job finishes the release.
+              rv="$(published_version "$name")"
+              if [[ -n "$rv" ]] && ! version_gt "$version" "$rv"; then
+                reason="already on crates.io ($rv)"
               fi
-
-              if [[ "${debug}" == "true" ]]
-              then
-                  echo "  ${name}: local=${version} remote=${remote_version:-<not published>}"
-              fi
-
-              if [[ -n "${remote_version}" && "${remote_version}" == "${version}" ]]
-              then
-                  exclude_args+=" --exclude ${name}"
-                  skipped+=("${name}@${version}")
-              else
-                  publishable+=("${name}@${version}")
-              fi
-          done < <(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
+            fi
+            if [[ "${DEBUG}" == "true" ]]; then
+              echo "  ${name}@${version}: ${reason:-publish}"
+            fi
+            if [[ -z "$reason" ]]; then
+              publishable+=("${name}@${version}")
+            else
+              exclude_args+=" --exclude ${name}"
+              skipped+=("${name}@${version}: ${reason}")
+            fi
+          done < <(jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv' <<< "$meta")
 
           echo ""
           echo "=== Workspace publish plan ==="
           if [[ ${#publishable[@]} -gt 0 ]]
           then
-              echo "Will publish (${#publishable[@]}):"
-              printf '  - %s\n' "${publishable[@]}"
+            echo "Will publish (${#publishable[@]}):"
+            printf '  - %s\n' "${publishable[@]}"
           else
-              echo "Nothing to publish — every publishable workspace crate is already at its registry version."
+            echo "Nothing to publish."
           fi
           if [[ ${#skipped[@]} -gt 0 ]]
           then
-              echo "Already on crates.io, skipping (${#skipped[@]}):"
-              printf '  - %s\n' "${skipped[@]}"
+            echo "Skipping (${#skipped[@]}):"
+            printf '  - %s\n' "${skipped[@]}"
           fi
 
           {
-              echo "exclude_args=${exclude_args}"
-              echo "publishable_count=${#publishable[@]}"
+            echo "exclude_args=${exclude_args}"
+            echo "publishable_count=${#publishable[@]}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Publish workspace
         if: ${{ (github.ref == 'refs/heads/main' || inputs.release_dry_run) && inputs.workspace_publish && steps.workspace-publish-plan.outputs.publishable_count != '0' }}
         # Branches always dry-run: only a real push to main publishes for real.
-        run: cargo publish --workspace${{ steps.workspace-publish-plan.outputs.exclude_args }}${{ (inputs.release_dry_run || github.ref != 'refs/heads/main') && ' --dry-run' || '' }}
+        # --no-verify: the verify job built these crates; here cargo only
+        # packages and uploads, so no dependency build script sees the token.
         env:
+          RUSTC: ${{ runner.temp }}/rustc-version-only
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
+          CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
+          EXCLUDE_ARGS: ${{ steps.workspace-publish-plan.outputs.exclude_args }}
+          FORCE_DRY_RUN: ${{ inputs.release_dry_run || github.ref != 'refs/heads/main' }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          read -ra exclude <<< "${EXCLUDE_ARGS}"
+          dry=()
+          [ "${FORCE_DRY_RUN}" = "true" ] && dry=(--dry-run)
+          locked=()
+          [ -f Cargo.lock ] && locked=(--locked)
+          cargo publish --workspace --no-verify "${locked[@]}" "${exclude[@]}" "${dry[@]}"
 
       - name: Tag published crates
         if: ${{ github.ref == 'refs/heads/main' && inputs.workspace_publish && !inputs.release_dry_run }}
+        env:
+          RUSTC: ${{ runner.temp }}/rustc-version-only
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
+          CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
         run: |
-          for pkg in $(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.publish != []) | "\(.name)@\(.version)"'); do
+          set -euo pipefail
+          meta="$(cargo metadata --no-deps --format-version 1)"
+          for pkg in $(jq -r '.packages[] | select(.publish != []) | "\(.name)@\(.version)"' <<< "$meta"); do
             name="${pkg%%@*}"
             version="${pkg##*@}"
             tag="${name}-v${version}"
@@ -240,9 +469,9 @@ jobs:
       # Publishes each publishable workspace crate independently, only when its
       # local version is STRICTLY GREATER than what is on crates.io. Key
       # properties:
-      #   * `cargo publish -p <crate>` verifies only that crate's dependency
-      #     tree, so an unrelated broken crate never blocks the others and the
-      #     whole workspace is not recompiled.
+      #   * Each crate uploads on its own, so an upload that fails for one
+      #     crate does not stop the others. A crate that fails to build stops
+      #     the release earlier, in the verify job (all or nothing).
       #   * Unchanged / equal versions are skipped entirely (no build, no
       #     publish); downgrades are never attempted.
       #   * Remote versions come from the crates.io sparse index (fast, no
@@ -253,14 +482,25 @@ jobs:
       #     so this is fully exercisable from a PR / test branch.
       #   * A trusted publishing token expires 30 minutes after it is minted,
       #     and one token for the whole run lost every crate published after
-      #     that. Each crate is verify-built with no token, then uploaded on a
-      #     token minted for it alone and revoked straight after.
+      #     that. Each crate is uploaded on a token minted for it alone and
+      #     revoked straight after.
+      #   * Nothing is built here. The verify job built every queued crate in a
+      #     job with no id-token; this step uploads with --no-verify, under a
+      #     rustc that answers only version queries, so no dependency build
+      #     script runs beside the OIDC request credentials.
       #   * Trusted publishing only: no CARGO_REGISTRY_TOKEN fallback.
       - name: Release (per-crate)
         if: ${{ (github.ref == 'refs/heads/main' || inputs.release_dry_run) && !inputs.workspace_publish }}
         env:
+          RUSTC: ${{ runner.temp }}/rustc-version-only
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: cargo:token
+          CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS: cargo:token
           DEBUG: ${{ inputs.release_debug }}
           MAX_RETRIES: ${{ inputs.release_max_retries }}
+          VERIFIED_CRATES: ${{ needs.verify.outputs.crates }}
           # Branches never publish for real — only a push to main with
           # release_dry_run=false does.
           FORCE_DRY_RUN: ${{ inputs.release_dry_run || github.ref != 'refs/heads/main' }}
@@ -268,26 +508,40 @@ jobs:
           set -uo pipefail
           dry=""
           [ "${FORCE_DRY_RUN}" = "true" ] && dry="--dry-run"
+          locked=()
+          [ -f Cargo.lock ] && locked=(--locked)
 
-          # Latest non-yanked version on crates.io via the sparse index.
+          # Latest non-yanked version on crates.io, from the sparse index. HTTP
+          # 404 means never published (prints nothing); any other failure stops
+          # the step rather than passing the crate off as new.
           published_version() {
-            local n="$1" p body
+            local n="${1,,}" p code tmp
             case "${#n}" in
               1) p="1/$n" ;;
               2) p="2/$n" ;;
               3) p="3/${n:0:1}/$n" ;;
               *) p="${n:0:2}/${n:2:2}/$n" ;;
             esac
-            # A never-published crate returns HTTP 404, which makes `curl -f`
-            # exit 22. Under `set -e -o pipefail` that would abort the whole
-            # step; instead treat "not found" as "no published version" so the
-            # crate is queued as new rather than crashing the release.
-            body="$(curl -fsSL "https://index.crates.io/$p" 2>/dev/null)" || return 0
-            printf '%s\n' "$body" \
-              | jq -rs 'map(select(.yanked | not).vers) | sort_by(split(".") | map(tonumber? // 0)) | last // ""'
+            tmp="$(mktemp)"
+            code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
+            case "$code" in
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              404) ;;
+              *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
+            esac
+            rm -f "$tmp"
           }
           # True iff $1 is a strictly higher semver than $2.
-          version_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+          # Semver order for sort -V: with "-" turned into "~", a pre-release
+          # (1.0.0-rc.1) sorts below its release (1.0.0). Build metadata is
+          # ignored, as semver says. Kept identical in every job: see
+          # scripts/release-helpers/test_version_helpers.py.
+          version_gt() {
+            local tilde='~' a="${1%%+*}" b="${2%%+*}"
+            a="${a/-/$tilde}"
+            b="${b/-/$tilde}"
+            [ "$a" != "$b" ] && [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$a" ]
+          }
 
           # Trusted publishing exchange, as rust-lang/crates-io-auth-action
           # does it: a GitHub OIDC token for audience crates.io, swapped for a
@@ -318,8 +572,9 @@ jobs:
               || unrevoked+=("$2")
           }
 
-          # Verify-build first with no token, then upload on a fresh one.
-          # --no-verify skips only that rebuild: publish still refuses an uncommitted tree.
+          # Upload on a fresh token. The verify job already built the crate;
+          # --no-verify skips the rebuild, and publish still refuses an
+          # uncommitted tree.
           # A dry run packages the crate with those already dry-run: their new
           # versions are not on crates.io, so a dependent could not resolve them.
           dry_done=()
@@ -328,16 +583,15 @@ jobs:
             local -a with=()
             if [ -n "$dry" ]; then
               for d in "${dry_done[@]}"; do with+=(-p "$d"); done
-              cargo package "${with[@]}" -p "$1" || return 1
+              cargo package --no-verify "${locked[@]}" "${with[@]}" -p "$1" || return 1
               dry_done+=("$1")
               return
             fi
-            cargo package -p "$1" || return 1
             if ! mint_token; then
               echo "::error::could not mint a trusted publishing token for $1; is a trusted publisher configured for it on crates.io?"
               return 1
             fi
-            CARGO_REGISTRY_TOKEN="$token" cargo publish -p "$1" --no-verify
+            CARGO_REGISTRY_TOKEN="$token" cargo publish -p "$1" --no-verify "${locked[@]}"
             rc=$?
             revoke_token "$token" "$1"
             return "$rc"
@@ -345,17 +599,23 @@ jobs:
 
           # Local versions of every publishable workspace crate (one metadata call).
           declare -A ver
+          meta="$(cargo metadata --no-deps --format-version 1)" || exit 1
           while IFS=$'\t' read -r name version; do
             ver["$name"]="$version"
-          done < <(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv')
+          done < <(jq -r '.packages[] | select(.publish != []) | [.name, .version] | @tsv' <<< "$meta")
 
-          # Version-gate: queue only crates whose local version is strictly newer.
+          # Version-gate: queue only crates whose local version is strictly
+          # newer, and only crates the verify job built.
+          read -ra verified <<< "${VERIFIED_CRATES}"
           todo=()
           for name in "${!ver[@]}"; do
             lv="${ver[$name]}"
-            rv="$(published_version "$name")"
-            if [ -n "$rv" ] && ! version_gt "$lv" "$rv"; then
+            rv="$(published_version "$name")" || exit 1
+            built=false
+            for v in "${verified[@]}"; do [ "$v" = "$name" ] && built=true; done
+            if [ "$built" != "true" ]; then
+              echo "skip   $name (not built by the verify job)"
+            elif [ -n "$rv" ] && ! version_gt "$lv" "$rv"; then
               echo "skip   $name ($lv <= crates.io $rv)"
             else
               echo "queue  $name ($lv; crates.io ${rv:-<new>})"
@@ -416,10 +676,16 @@ jobs:
 
       # always(): a partial failure (e.g. one crate blocked on an external dep)
       # still publishes the others irreversibly, so their tags must be pushed
-      # even though an earlier step exited non-zero.
+      # even though an earlier step exited non-zero. Never after a failed
+      # commit check, and tags only: the branch is never pushed from here.
       - name: Push Tags
-        if: ${{ always() && github.ref == 'refs/heads/main' && !inputs.release_dry_run }}
-        run: git push --follow-tags
+        if: ${{ always() && steps.commit-check.outcome == 'success' && github.ref == 'refs/heads/main' && !inputs.release_dry_run }}
+        env:
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" push origin --tags
 
       - name: Check disk usage
         run: df -h
