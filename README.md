@@ -258,10 +258,12 @@ jobs:
 Larger runners are billed even for public repositories, and the runner's group
 must allow the calling repository.
 
-`release.yaml` takes the same `runs-on` input for its publish job, plus
+`release.yaml` takes the same `runs-on` input for its verify job, plus
 `build-jobs` (default `0`, cargo's default of one job per CPU). Lower it when
-verifying a large crate exhausts the runner's memory and the job is killed
-mid-publish:
+verifying a large crate exhausts the runner's memory and the verify job is
+killed, before anything publishes. The publish job always runs on
+`ubuntu-24.04`: it compiles nothing, and a fresh runner keeps it apart from the
+build:
 
 ```yaml
 jobs:
