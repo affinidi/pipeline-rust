@@ -5,10 +5,12 @@ verify, the workspace plan and the per-crate release. A reusable workflow
 cannot share shell functions across jobs without another checkout or an
 unpinned action, so the copies stay, and this test fails when they drift.
 It also runs the jq ranking and the comparison on version lists with
-pre-releases, build metadata and yanked versions.
+pre-releases, build metadata and yanked versions, and runs the index lookup
+against a fake curl: only "never published" may read as a new crate.
 """
 
 import json
+import os
 import re
 import subprocess
 import textwrap
@@ -99,6 +101,50 @@ class VersionGtTest(unittest.TestCase):
         self.assertTrue(gt("1.10.0", "1.9.0"))
         self.assertTrue(gt("1.0.0-rc.10", "1.0.0-rc.9"))
         self.assertFalse(gt("0.9.9", "1.0.0-rc.1"))
+
+
+# A stand-in for curl that writes FAKE_BODY to the -o file and prints FAKE_STATUS
+# as the HTTP code, the way published_version calls it.
+FAKE_CURL = textwrap.dedent(
+    """
+    curl() {
+      local out=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac
+      done
+      printf '%s' "$FAKE_BODY" > "$out"
+      printf '%s' "$FAKE_STATUS"
+    }
+    """
+)
+
+
+def lookup(status: str, body: str = "") -> subprocess.CompletedProcess:
+    """published_version for one crate, against an index that answers status and body."""
+    script = FAKE_CURL + copies("published_version")[0] + '\npublished_version "some-crate"'
+    env = {**os.environ, "FAKE_STATUS": status, "FAKE_BODY": body}
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+
+
+def bash_major() -> int:
+    result = subprocess.run(["bash", "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, check=False)
+    return int(result.stdout.strip() or 0)
+
+
+@unittest.skipUnless(bash_major() >= 4, "published_version needs bash 4 or later, as on the release runners")
+class LookupTest(unittest.TestCase):
+    def test_an_entry_that_cannot_be_read_fails_instead_of_reading_as_new(self) -> None:
+        result = lookup("200", "<html>not an index entry</html>")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_crate_never_published_reads_as_new(self) -> None:
+        result = lookup("404")
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+
+    def test_any_other_answer_fails(self) -> None:
+        for status in ("000", "403", "503"):
+            self.assertNotEqual(lookup(status).returncode, 0, status)
 
 
 if __name__ == "__main__":

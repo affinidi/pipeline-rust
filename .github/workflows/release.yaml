@@ -92,9 +92,9 @@ jobs:
       contents: read
     # The release job uploads exactly these crates, from exactly this commit.
     # Both come from the plan step, which builds nothing. A build script that
-    # owns this VM could still forge them, but `crates` is only an equality
-    # filter on workspace crates of this commit, and `sha` can only fail the
-    # release's commit check.
+    # owns this VM could still forge them, so the release job refuses a `sha`
+    # other than the commit it checked out (on main, the run's own commit) and
+    # any name in `crates` that is not a publishable crate of that commit.
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
       crates: ${{ steps.plan.outputs.crates }}
@@ -139,8 +139,9 @@ jobs:
         run: |
           set -euo pipefail
           # Latest non-yanked version on crates.io, from the sparse index. HTTP
-          # 404 means never published (prints nothing); any other failure stops
-          # the step rather than passing the crate off as new.
+          # 404 means never published (prints nothing); any other failure, an
+          # entry that cannot be read included, stops the step rather than
+          # passing the crate off as new.
           published_version() {
             local n="${1,,}" p code tmp
             case "${#n}" in
@@ -152,7 +153,8 @@ jobs:
             tmp="$(mktemp)"
             code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
             case "$code" in
-              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" \
+                || { echo "::error::crates.io index entry for $1 could not be read" >&2; rm -f "$tmp"; return 1; } ;;
               404) ;;
               *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
             esac
@@ -251,14 +253,25 @@ jobs:
           ref: ${{ github.head_ref }}
           persist-credentials: false
 
+      # The verify job ran dependency build scripts, so its outputs are checked,
+      # not trusted: a real release uploads the commit this run started from.
       - name: Check this is the commit the verify job built
         id: commit-check
         env:
           VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
         run: |
           head="$(git rev-parse HEAD)"
-          if [ -z "${VERIFIED_SHA}" ] || [ "${head}" != "${VERIFIED_SHA}" ]; then
-            echo "::error::checked out ${head}, but the verify job built ${VERIFIED_SHA:-nothing}; the branch moved: re-run all jobs, not only the failed one"
+          if ! [[ "${VERIFIED_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the verify job reported '${VERIFIED_SHA}', which is not a commit id"
+            exit 1
+          fi
+          if [ "${head}" != "${VERIFIED_SHA}" ]; then
+            echo "::error::checked out ${head}, but the verify job built ${VERIFIED_SHA}; the branch moved: re-run all jobs, not only the failed one"
+            exit 1
+          fi
+          # On main this job can publish: the commit must be the run's own.
+          if [ "${GITHUB_REF}" = "refs/heads/main" ] && [ "${VERIFIED_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "::error::the verify job built ${VERIFIED_SHA}, but this run is for ${GITHUB_SHA}"
             exit 1
           fi
 
@@ -294,6 +307,28 @@ jobs:
           esac
           SHIM
           chmod +x "${shim}"
+
+      # The verify job's crate list only filters which crates upload, but a
+      # name that is not a publishable crate of this commit means its outputs
+      # cannot be trusted: stop before anything authenticates.
+      - name: Check the crates the verify job named
+        env:
+          RUSTC: ${{ runner.temp }}/rustc-version-only
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          RUSTUP_TOOLCHAIN: ${{ inputs.toolchain }}
+          VERIFIED_CRATES: ${{ needs.verify.outputs.crates }}
+        run: |
+          set -euo pipefail
+          members="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name')"
+          read -ra verified <<< "${VERIFIED_CRATES}"
+          for name in "${verified[@]}"; do
+            if ! grep -qxF -- "${name}" <<< "${members}"; then
+              echo "::error::the verify job named '${name}', which is not a publishable crate of this workspace"
+              exit 1
+            fi
+          done
+          echo "${#verified[@]} crate(s) from the verify job, all publishable crates of this workspace"
 
       # Workspace path only: the per-crate path mints its own token per crate.
       - name: Authenticate to crates.io (OIDC trusted publishing)
@@ -342,8 +377,9 @@ jobs:
           skipped=()
           publishable=()
           # Latest non-yanked version on crates.io, from the sparse index. HTTP
-          # 404 means never published (prints nothing); any other failure stops
-          # the step rather than passing the crate off as new.
+          # 404 means never published (prints nothing); any other failure, an
+          # entry that cannot be read included, stops the step rather than
+          # passing the crate off as new.
           published_version() {
             local n="${1,,}" p code tmp
             case "${#n}" in
@@ -355,7 +391,8 @@ jobs:
             tmp="$(mktemp)"
             code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
             case "$code" in
-              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" \
+                || { echo "::error::crates.io index entry for $1 could not be read" >&2; rm -f "$tmp"; return 1; } ;;
               404) ;;
               *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
             esac
@@ -512,8 +549,9 @@ jobs:
           [ -f Cargo.lock ] && locked=(--locked)
 
           # Latest non-yanked version on crates.io, from the sparse index. HTTP
-          # 404 means never published (prints nothing); any other failure stops
-          # the step rather than passing the crate off as new.
+          # 404 means never published (prints nothing); any other failure, an
+          # entry that cannot be read included, stops the step rather than
+          # passing the crate off as new.
           published_version() {
             local n="${1,,}" p code tmp
             case "${#n}" in
@@ -525,7 +563,8 @@ jobs:
             tmp="$(mktemp)"
             code="$(curl -sS -L -o "$tmp" -w '%{http_code}' "https://index.crates.io/$p")" || code=000
             case "$code" in
-              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" ;;
+              200) jq -rs 'def core: split("+")[0]; map(select(.yanked | not).vers) | sort_by((core | split("-")[0] | split(".") | map(tonumber? // 0)), (core | contains("-") | not), (core | split("-")[1:] | join("-") | split(".") | map(tonumber? // .))) | last // ""' <"$tmp" \
+                || { echo "::error::crates.io index entry for $1 could not be read" >&2; rm -f "$tmp"; return 1; } ;;
               404) ;;
               *) echo "::error::crates.io index lookup for $1 failed (HTTP $code)" >&2; rm -f "$tmp"; return 1 ;;
             esac
