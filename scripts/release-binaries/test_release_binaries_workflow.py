@@ -14,7 +14,7 @@ import pathlib
 import re
 import unittest
 
-import yaml  # ty: ignore[unresolved-import]  # lint.yaml runs this test with --with pyyaml
+import yaml  # lint.yaml runs this test with uv run --with pyyaml
 
 WORKFLOW = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release-binaries.yaml"
 PROVENANCE_PERMISSIONS = ("id-token", "attestations")
