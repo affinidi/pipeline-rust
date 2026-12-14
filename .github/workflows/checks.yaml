@@ -115,7 +115,38 @@ jobs:
       ubuntu-rust-deps: ${{ inputs.ubuntu-rust-deps }}
       runs-on: ${{ inputs.runs-on }}
 
+  # Decides whether the Snyk scan can run. A run that gets no
+  # SNYK_SCANNER_TOKEN (a pull request the caller passes no secrets to, a
+  # fork, Dependabot) skips the scan with a warning instead of failing at the
+  # Snyk sign-in, which says nothing about the code. On a protected branch or
+  # tag the token is required, so a missing one still fails. The audit job
+  # runs cargo audit on every run either way. Secrets cannot be read in a
+  # job-level `if`, hence this small job; it checks out nothing.
+  snyk-token:
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      present: ${{ steps.check.outputs.present }}
+    steps:
+      - name: Check for the Snyk token
+        id: check
+        env:
+          SNYK_SCANNER_TOKEN: ${{ secrets.SNYK_SCANNER_TOKEN }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if [ -n "${SNYK_SCANNER_TOKEN}" ]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+          elif [ "${REF_PROTECTED}" = "true" ]; then
+            echo "::error title=Snyk token missing::SNYK_SCANNER_TOKEN is empty on a protected ref. Pass it to this workflow."
+            exit 1
+          else
+            echo "::warning title=Snyk scan skipped::SNYK_SCANNER_TOKEN is not available to this run, so the Snyk scan is skipped. It runs on protected branches and tags."
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+          fi
+
   rust-scan:
+    needs: snyk-token
+    if: needs.snyk-token.outputs.present == 'true'
     uses: affinidi/pipeline-security/.github/workflows/rust-scanner.yml@150fb792fd9533bd7599fec40d7f0f6a09325228 # affinidi/pipeline-security#25 head, 2026-11-25
     # The scanner only reads the code: pass it its own secrets, not every one.
     permissions:
