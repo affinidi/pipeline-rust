@@ -118,8 +118,11 @@ jobs:
     uses: affinidi/pipeline-rust/.github/workflows/release-binaries.yaml@<commit>
     permissions:
       contents: write      # the publish job writes the release
-      id-token: write      # build provenance: keyless signing (optional)
-      attestations: write  # build provenance: stores the attestation (optional)
+      # Build provenance (optional). Artifact attestations need a public repository,
+      # or GitHub Enterprise Cloud for private and internal ones. Where they are not
+      # available, drop both lines and set attest-provenance: false.
+      id-token: write      # build provenance: keyless signing
+      attestations: write  # build provenance: stores the attestation
     with:
       binary: my-cli
       toolchain: '1.96.0'
@@ -163,7 +166,12 @@ When the calling job grants `id-token: write` and `attestations: write`, the
 attest job signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
 attestation for each archive with `actions/attest`, before the release is
 published. The signature is keyless: a short-lived Sigstore certificate bound to
-this workflow. If the attestation fails, nothing is published.
+this workflow. If the attestation fails, nothing is published. Only the archives
+this run built are signed: exactly one per target, or the attestation fails.
+
+The attest job has no `permissions` block, so it inherits the calling job's
+whole grant, `contents: write` included. It runs only fixed shell steps and
+sha-pinned first-party actions, no repository or archive code.
 
 Without `id-token: write` the run publishes as before and shows a warning.
 Grant both permissions, or neither: with only `id-token: write` the attestation
@@ -180,8 +188,20 @@ Check an archive against its attestation:
 ```sh
 gh attestation verify my-cli-1.4.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo <owner>/<repo> \
-  --signer-workflow affinidi/pipeline-rust/.github/workflows/release-binaries.yaml
+  --source-ref refs/tags/v1.4.0 \
+  --signer-workflow affinidi/pipeline-rust/.github/workflows/release-binaries.yaml \
+  --signer-digest <the pipeline-rust commit you pin>
 ```
+
+`--signer-workflow` names this workflow but not which branch or commit of it
+signed. `--source-ref` checks that the archive was built from the tag, and
+`--signer-digest` that it was signed by the workflow commit you reviewed and
+pinned.
+
+The certificate and the provenance describe the attest job, which always runs on
+a GitHub-hosted `ubuntu-24.04` runner. When `runs-on` points the build at a
+self-hosted runner, the provenance still names a GitHub-hosted one, so
+`--deny-self-hosted-runners` does not show where the archive was built.
 
 ## Release branches
 
@@ -302,8 +322,8 @@ jobs:
       build-jobs: 2
 ```
 
-`release-binaries.yaml` takes `runs-on` for its build jobs only; the smoke test
-and release jobs stay on `ubuntu-24.04`. It must be an x86_64 Linux runner
+`release-binaries.yaml` takes `runs-on` for its build jobs only; the smoke test,
+attest and release jobs stay on `ubuntu-24.04`. It must be an x86_64 Linux runner
 with Docker, because the build runs in a Debian bookworm container that builds
 x86_64 natively and cross compiles aarch64.
 

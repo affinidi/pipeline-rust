@@ -14,8 +14,9 @@
 #
 # When the calling job grants id-token: write and attestations: write, each
 # archive gets a signed SLSA build provenance attestation (keyless, Sigstore)
-# before the release is published. Without them the run still publishes and
-# shows a warning.
+# before the release is published. Without id-token: write the run still
+# publishes and shows a warning. With id-token: write but not
+# attestations: write the attestation fails and nothing is published.
 on:
   workflow_call:
     inputs:
@@ -63,7 +64,7 @@ on:
         type: string
         default: ubuntu-24.04
       attest-provenance:
-        description: "Attest build provenance for each archive when the calling job grants id-token: write and attestations: write. Without them the run warns and publishes. false skips the attestation without the warning."
+        description: "Attest build provenance for each archive when the calling job grants id-token: write and attestations: write. Without id-token: write the run warns and publishes. With id-token: write but not attestations: write the attestation fails and nothing is published. false skips the attestation without the warning."
         required: false
         type: boolean
         default: true
@@ -293,8 +294,9 @@ jobs:
     # permission the calling job does not grant fails before any job runs, so
     # asking for id-token or attestations here would break every caller that
     # grants only contents: write. This job inherits the caller's grant instead,
-    # attests only when it includes id-token: write, and runs only the pinned
-    # actions below, no repository code.
+    # contents: write included, attests only when it includes id-token: write,
+    # and runs only the fixed shell steps and sha-pinned first-party actions
+    # below, no repository or archive code.
     steps:
       - name: Check that the caller granted the provenance permissions
         id: grant
@@ -319,19 +321,44 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # The download pattern also matches artifacts this workflow did not build,
+      # such as another job's or another binary's whose name starts the same.
+      # Only this run's archives are signed: exactly one per target.
+      - name: Check that the archives are the ones this run built
+        if: ${{ steps.grant.outputs.attest == 'true' }}
+        env:
+          BINARY: ${{ inputs.binary }}
+          TARGETS: ${{ inputs.targets }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          expected="$(jq -r --arg prefix "${BINARY}-${TAG#v}-" '.[] | $prefix + . + ".tar.gz"' <<< "${TARGETS}" | sort)"
+          found="$(for archive in dist/*.tar.gz; do if [ -e "${archive}" ]; then echo "${archive##*/}"; fi; done | sort)"
+          if [ "${found}" != "${expected}" ]; then
+            echo "::error title=Unexpected archives::Expected exactly: $(tr '\n' ' ' <<< "${expected}"). Found: $(tr '\n' ' ' <<< "${found}"). Rename the other artifacts of this run so they do not start with ${BINARY}-."
+            exit 1
+          fi
+
       # Signs with a short-lived Sigstore certificate bound to this workflow and
       # stores the attestation in the calling repository. A failure here stops
       # the release, so an opted-in caller never ships an unattested archive.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
         if: ${{ steps.grant.outputs.attest == 'true' }}
         with:
           subject-path: dist/*.tar.gz
+
+      - name: Explain a failed attestation
+        if: ${{ failure() && steps.attest.outcome == 'failure' }}
+        run: |
+          echo "::error title=Build provenance failed::The archives could not be attested, so nothing is published. The calling job must grant both id-token: write and attestations: write, and artifact attestations need a public repository or GitHub Enterprise Cloud. Set attest-provenance: false to publish without them."
 
   release:
     name: Publish GitHub Release
     needs: [smoke-test, attest]
     runs-on: ubuntu-24.04
-    # The only job that asks for write access to the repository.
+    # The only job that asks for write access to the repository. The attest job
+    # inherits it from the caller's grant instead of asking.
     permissions:
       contents: write
     concurrency:
