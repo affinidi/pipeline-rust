@@ -11,6 +11,11 @@
 # when it needs a newer one. aarch64 is cross compiled on the x86_64 runner
 # with Debian's gcc-aarch64-linux-gnu, and the libraries in `apt-deps` are
 # installed for the target architecture through Debian multiarch.
+#
+# When the calling job grants id-token: write and attestations: write, each
+# archive gets a signed SLSA build provenance attestation (keyless, Sigstore)
+# before the release is published. Without them the run still publishes and
+# shows a warning.
 on:
   workflow_call:
     inputs:
@@ -57,6 +62,11 @@ on:
         required: false
         type: string
         default: ubuntu-24.04
+      attest-provenance:
+        description: "Attest build provenance for each archive when the calling job grants id-token: write and attestations: write. Without them the run warns and publishes. false skips the attestation without the warning."
+        required: false
+        type: boolean
+        default: true
 
 defaults:
   run:
@@ -275,11 +285,53 @@ jobs:
               fi
             '
 
-  release:
-    name: Publish GitHub Release
+  attest:
+    name: Attest build provenance
     needs: [smoke-test]
     runs-on: ubuntu-24.04
-    # The only job that can write to the repository.
+    # No permissions block, on purpose. A called workflow whose job asks for a
+    # permission the calling job does not grant fails before any job runs, so
+    # asking for id-token or attestations here would break every caller that
+    # grants only contents: write. This job inherits the caller's grant instead,
+    # attests only when it includes id-token: write, and runs only the pinned
+    # actions below, no repository code.
+    steps:
+      - name: Check that the caller granted the provenance permissions
+        id: grant
+        env:
+          ATTEST_PROVENANCE: ${{ inputs.attest-provenance }}
+        run: |
+          set -euo pipefail
+          if [ "${ATTEST_PROVENANCE}" != "true" ]; then
+            echo "::notice title=Build provenance off::attest-provenance is false, so the archives get no build provenance attestation."
+            echo "attest=false" >> "${GITHUB_OUTPUT}"
+          elif [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::warning title=Build provenance skipped::The calling job does not grant id-token: write, so the archives get no build provenance attestation. Grant id-token: write and attestations: write to attest them, or set attest-provenance: false."
+            echo "attest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "attest=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.grant.outputs.attest == 'true' }}
+        with:
+          pattern: ${{ inputs.binary }}-*
+          path: dist
+          merge-multiple: true
+
+      # Signs with a short-lived Sigstore certificate bound to this workflow and
+      # stores the attestation in the calling repository. A failure here stops
+      # the release, so an opted-in caller never ships an unattested archive.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ steps.grant.outputs.attest == 'true' }}
+        with:
+          subject-path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [smoke-test, attest]
+    runs-on: ubuntu-24.04
+    # The only job that asks for write access to the repository.
     permissions:
       contents: write
     concurrency:
@@ -304,9 +356,6 @@ jobs:
           set -euo pipefail
           sha256sum -- *.tar.gz > SHA256SUMS
           cat SHA256SUMS
-
-      # Build provenance (actions/attest-build-provenance, with id-token: write
-      # and attestations: write) goes here once the calling repository is public.
 
       # The release is created as a draft with every file attached and published
       # last, so nobody sees a release with missing archives. A rerun replaces a

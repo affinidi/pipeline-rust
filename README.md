@@ -117,7 +117,9 @@ jobs:
   linux-binaries:
     uses: affinidi/pipeline-rust/.github/workflows/release-binaries.yaml@<commit>
     permissions:
-      contents: write  # only the final publish job uses it
+      contents: write      # the publish job writes the release
+      id-token: write      # build provenance: keyless signing (optional)
+      attestations: write  # build provenance: stores the attestation (optional)
     with:
       binary: my-cli
       toolchain: '1.96.0'
@@ -137,6 +139,7 @@ jobs:
 | `smoke-test` | empty | Extra shell commands run after `<binary> --version` and `<binary> --help`, with the binary on `PATH`. |
 | `max-glibc` | empty | Highest glibc version the binary may need, for example `2.34`. The build fails if it needs a newer one. Empty skips the check. |
 | `runs-on` | `ubuntu-24.04` | Runner for the build jobs. Must be an x86_64 Linux runner with Docker. See [Choosing the runner](#choosing-the-runner). |
+| `attest-provenance` | `true` | Attest build provenance for each archive when the calling job grants `id-token: write` and `attestations: write`. See [Build provenance](#build-provenance). |
 
 The smoke test runs on a bare `debian:bookworm-slim` image with only the
 `smoke-test-apt-deps` packages added. `--version` and `--help` make no network
@@ -153,6 +156,32 @@ Release rules:
 - Rerunning a failed run replaces the draft release that run left behind.
 - The tag must equal `v` plus the version in the owning package's
   `Cargo.toml`, so `v1.4.0` for version `1.4.0`.
+
+### Build provenance
+
+When the calling job grants `id-token: write` and `attestations: write`, the
+attest job signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance)
+attestation for each archive with `actions/attest`, before the release is
+published. The signature is keyless: a short-lived Sigstore certificate bound to
+this workflow. If the attestation fails, nothing is published.
+
+Without `id-token: write` the run publishes as before and shows a warning.
+Grant both permissions, or neither: with only `id-token: write` the attestation
+fails and stops the release. No job in the workflow asks for these permissions
+itself, because a called workflow that asks for more than its caller grants
+fails before any job runs.
+
+Artifact attestations need a public repository, or GitHub Enterprise Cloud for
+private and internal ones. Set `attest-provenance: false` where they are not
+available, to skip the attestation without the warning.
+
+Check an archive against its attestation:
+
+```sh
+gh attestation verify my-cli-1.4.0-x86_64-unknown-linux-gnu.tar.gz \
+  --repo <owner>/<repo> \
+  --signer-workflow affinidi/pipeline-rust/.github/workflows/release-binaries.yaml
+```
 
 ## Release branches
 
