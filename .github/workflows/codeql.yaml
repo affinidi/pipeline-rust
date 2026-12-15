@@ -8,9 +8,11 @@ on:
     inputs:
       languages:
         description: >-
-          JSON list of CodeQL languages to analyse, one job each. All are
-          analysed without a build (build-mode none), so only languages that
-          support it work: actions, javascript-typescript, python, ruby, rust.
+          JSON list of CodeQL languages to analyse, one job each, such as
+          actions, javascript-typescript, python or rust. All are analysed
+          without a build (build-mode none), so use only languages that
+          support it; CodeQL's docs list them:
+          https://docs.github.com/en/code-security/code-scanning/creating-an-advanced-setup-for-code-scanning/codeql-code-scanning-for-compiled-languages#codeql-build-modes
           A language with no source in the repository fails its job.
         required: false
         type: string
@@ -32,8 +34,8 @@ jobs:
     name: Analyze (${{ matrix.language }})
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    # The caller must grant at least these. actions: read is needed on private
-    # repositories only.
+    # CodeQL needs actions: read only on private repositories, but this job
+    # requests it, so every caller must grant all three, public or private.
     permissions:
       actions: read
       contents: read
