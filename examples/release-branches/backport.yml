@@ -1,21 +1,95 @@
 name: Backport
 
 # A merged PR labelled `backport release/<major.minor>` is cherry-picked onto
-# that branch as a new PR. Checks out no PR code to run.
+# that branch as a new PR. Checks out no PR code to run. Keep this file named
+# `backport.yml`: the relay below starts it by name.
+#
+# Not `pull_request_target`: GitHub blocks it on public repositories by
+# default since 2026-12-02
+# (https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target).
+# Instead:
+#   * push to main: `find` looks up the PR the merge commit came from and
+#     backports it if it carries a backport label.
+#   * pull_request `labeled`: a label added after the merge. That job holds no
+#     secrets and checks out nothing; it starts this workflow on main through
+#     workflow_dispatch, which GITHUB_TOKEN may do. On a PR from a fork its
+#     token is read-only, so it fails with the command a maintainer runs.
+#   * workflow_dispatch with `pr`: that hand-run, from main. Also for a PR
+#     merged before this workflow was adopted: its late label runs the old one.
+# The release-bot secrets are only ever used in a run on main.
+#
+# Each run backports every backport label on the PR, not only the newest one.
+# A branch that already has the fix, or an open backport PR, is skipped.
 
 on:
-  pull_request_target:
-    types: [closed, labeled]
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the merged PR to backport
+        required: true
+        type: number
 
 permissions:
   contents: read
 
 jobs:
+  relay-label:
+    name: Relay a backport label added after the merge
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.label.name, 'backport release/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write  # start this workflow on main (gh workflow run)
+    steps:
+      - name: Start the backport on main
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run backport.yml --ref main -f pr="$PR"
+      - name: A fork's PR is started by hand
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          echo "::error::This run cannot start a backport for a fork's PR. Someone with write access runs Actions → Backport → Run workflow (from main, pr=$PR), or: gh workflow run backport.yml --ref main -f pr=$PR"
+          exit 1
+
+  find:
+    name: Find the merged PR
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read  # the merged PR and its labels
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+    steps:
+      - id: find
+        uses: affinidi/pipeline-rust/.github/actions/release-backport-find@<commit>
+        with:
+          pr: ${{ inputs.pr }}
+
   backport:
     name: Backport
-    if: >-
-      github.event.pull_request.merged == true &&
-      (github.event.action == 'closed' || startsWith(github.event.label.name, 'backport '))
+    needs: find
+    if: needs.find.outputs.pr != ''
+    # One run at a time per PR: a push and a relayed label never push to the
+    # same backport branch together.
+    concurrency:
+      group: backport-${{ needs.find.outputs.pr }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 15
@@ -31,3 +105,4 @@ jobs:
       - uses: affinidi/pipeline-rust/.github/actions/release-backport@<commit>
         with:
           token: ${{ steps.app.outputs.token }}
+          source-pr-number: ${{ needs.find.outputs.pr }}
