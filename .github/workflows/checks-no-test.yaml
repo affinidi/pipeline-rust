@@ -114,7 +114,7 @@ jobs:
   rust-scan:
     needs: snyk-token
     if: needs.snyk-token.outputs.present == 'true'
-    uses: affinidi/pipeline-security/.github/workflows/rust-scanner.yml@150fb792fd9533bd7599fec40d7f0f6a09325228 # affinidi/pipeline-security#25 head, 2026-11-25
+    uses: affinidi/pipeline-security/.github/workflows/rust-scanner.yml@562c63eebc9a465ef61c605d7eb6cc857d8a51b7 # main, 2026-12-10
     # The scanner only reads the code: pass it its own secrets, not every one.
     permissions:
       contents: read

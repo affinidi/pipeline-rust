@@ -9,4 +9,6 @@
 /.github/workflows/audit.yaml       @tupi1337 @roland-gh-aff @lokeshxc @yilmazlarmurat @vikramvashisthaff
 /.github/workflows/cargo-deny.yaml  @tupi1337 @roland-gh-aff @lokeshxc @yilmazlarmurat @vikramvashisthaff
 /.github/workflows/codeql.yaml      @tupi1337 @roland-gh-aff @lokeshxc @yilmazlarmurat @vikramvashisthaff
+# release.yaml keeps dependency build code away from the crates.io identity.
+/.github/workflows/release.yaml     @tupi1337 @roland-gh-aff @lokeshxc @yilmazlarmurat @vikramvashisthaff
 /SECURITY.md                        @tupi1337 @roland-gh-aff @lokeshxc @yilmazlarmurat @vikramvashisthaff
