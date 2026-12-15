@@ -41,3 +41,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: uv run --no-project --python 3.12 python -m unittest discover -s scripts/release-branch -p 'test_*.py' -v
+      - name: Python tests (release.yaml version helpers)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: uv run --no-project --python 3.12 python -m unittest discover -s scripts/release-helpers -p 'test_*.py' -v
