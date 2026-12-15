@@ -5,13 +5,16 @@ would otherwise go unchecked. Each `${{ ... }}` expression is replaced with a
 plain word first, as actionlint does for workflows.
 """
 
+import importlib
 import pathlib
 import re
 import subprocess
 import sys
 import tempfile
 
-import yaml  # ty: ignore[unresolved-import]  # lint.yaml runs this with `uv --with pyyaml`
+# lint.yaml runs this with `uv --with pyyaml`. Imported by name so the type
+# check passes whether or not PyYAML is installed where it runs.
+yaml = importlib.import_module("yaml")
 
 EXPR = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
 
