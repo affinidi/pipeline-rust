@@ -2,20 +2,97 @@ name: Backport
 
 # A merged PR labelled `backport release/<major.minor>` is cherry-picked onto
 # that branch as a new PR. Checks out no PR code to run.
+#
+# Not `pull_request_target`: GitHub blocks it on public repositories by
+# default (since 2026-12-02). Instead:
+#   * push to main: `find` looks up the PR the merge commit came from and
+#     backports it if it carries a backport label.
+#   * pull_request `labeled`: a label added after the merge. That job holds no
+#     secrets and checks out nothing; it starts this workflow on main through
+#     workflow_dispatch, which GITHUB_TOKEN may do. On a PR from a fork its
+#     token is read-only: run the dispatch by hand.
+#   * workflow_dispatch with `pr`: that hand-run, from main.
+# The release-bot secrets are only ever used in a run on main.
 
 on:
-  pull_request_target:
-    types: [closed, labeled]
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Number of the merged PR to backport
+        required: true
+        type: number
 
 permissions:
   contents: read
 
 jobs:
+  relay-label:
+    name: Relay a backport label added after the merge
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.label.name, 'backport release/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh workflow run backport.yml --ref main -f pr="$PR"
+
+  find:
+    name: Find the merged PR
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            pr=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+            [ -n "$pr" ] || { echo "No merged PR for $SHA."; exit 0; }
+          else
+            pr="$INPUT_PR"
+            [[ "$pr" =~ ^[0-9]+$ ]] || { echo "::error::not a PR number: $pr"; exit 1; }
+            read -r merged base < <(gh pr view "$pr" --json mergedAt,baseRefName \
+              --jq '(.mergedAt != null | tostring) + " " + .baseRefName')
+            [ "$merged" = true ] && [ "$base" = main ] \
+              || { echo "::error::#$pr is not a PR merged into main"; exit 1; }
+          fi
+          n=$(gh pr view "$pr" --json labels \
+            --jq '[.labels[].name | select(test("^backport release/[0-9]+\\.[0-9]+$"))] | length')
+          [ "$n" -gt 0 ] || { echo "#$pr has no backport label."; exit 0; }
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
   backport:
     name: Backport
-    if: >-
-      github.event.pull_request.merged == true &&
-      (github.event.action == 'closed' || startsWith(github.event.label.name, 'backport '))
+    needs: find
+    if: needs.find.outputs.pr != ''
+    concurrency:
+      group: backport-${{ needs.find.outputs.pr }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: release
     timeout-minutes: 15
@@ -31,3 +108,4 @@ jobs:
       - uses: affinidi/pipeline-rust/.github/actions/release-backport@<commit>
         with:
           token: ${{ steps.app.outputs.token }}
+          source-pr-number: ${{ needs.find.outputs.pr }}

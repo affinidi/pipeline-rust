@@ -10,7 +10,7 @@ pipeline for Affinidi rust projects
 name: checks
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - synchronize

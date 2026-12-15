@@ -91,6 +91,9 @@ The prep refuses:
    opens as a draft with the conflict committed: resolve it on that branch.
    A conflict in `CHANGELOG.md` is expected; drop that hunk, since a patch's
    changelog comes from commit subjects.
+   The label can go on before or after the merge: the backport runs on `main`
+   either way. On a PR from a fork, a label added after the merge cannot start
+   it; run `gh workflow run backport.yml --ref main -f pr=<number>`.
 3. Review and merge the backport, then prepare an `rc` or `patch`.
 
 Only when the code no longer exists on `main` does a fix go straight into
