@@ -53,8 +53,10 @@ by step:
 
 ## What goes on a release branch
 
-Fix on `main` first. Then label the merged PR `backport release/<major.minor>`,
-one label per branch, and a backport PR opens on that branch. Only when the
+Fix on `main` first, and label the PR `backport release/<major.minor>`, one
+label per branch, before or after merging: a backport PR opens on that branch
+once both are done. A fork's PR labelled after merging is started by hand: see
+[How to release](https://github.com/affinidi/pipeline-rust/blob/main/docs/how-to-release.md#backport-a-fix). Only when the
 code no longer exists on `main` does a maintainer label a PR into the release
 branch `release-direct`, and its description says why. The `branch rules`
 check enforces this.

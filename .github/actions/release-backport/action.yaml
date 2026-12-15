@@ -3,9 +3,10 @@
 # a draft carrying the conflict. It checks out no PR code to run.
 #
 # Call it from a run on the default branch and pass `source-pr-number`: GitHub
-# blocks `pull_request_target` on public repositories by default (since
-# 2026-12-02), so examples/release-branches/backport.yml runs on push to main
-# and finds the merged PR itself. Without `source-pr-number` the PR comes from
+# blocks `pull_request_target` on public repositories by default since
+# 2026-12-02 (https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target),
+# so examples/release-branches/backport.yml runs on push to main and finds the
+# merged PR with release-backport-find. Without `source-pr-number` the PR comes from
 # the event payload, as before (a `pull_request_target` caller).
 #
 # token opens the PR. One opened with GITHUB_TOKEN runs no CI, so pass a
