@@ -65,10 +65,21 @@ jobs:
         ports:
           - 6379:6379
     steps:
+      - name: Refuse a fork's PR under pull_request_target
+        # Fail, not skip: a skipped job counts as passing a required check. The
+        # fork's code must not run with the caller's secrets and token, and checking
+        # the base branch instead would pass without testing the PR.
+        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::A fork's pull request cannot be checked under pull_request_target: call these workflows from pull_request (see pipeline-rust's README)."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.head_ref }}
+          # Empty: the event's commit (a PR's merge commit, which works for forks).
+          # Under pull_request_target, the PR head SHA, only for a PR from the calling
+          # repository (github.repository): a fork's PR fails the step above.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || '' }}
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ inputs.toolchain }}

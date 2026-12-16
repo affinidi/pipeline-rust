@@ -99,10 +99,21 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       crates: ${{ steps.plan.outputs.crates }}
     steps:
+      - name: Refuse a fork's PR under pull_request_target
+        # Fail, not skip: a skipped job counts as passing a required check. The
+        # fork's code must not run with the caller's secrets and token, and checking
+        # the base branch instead would pass without testing the PR.
+        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::A fork's pull request cannot be checked under pull_request_target: call these workflows from pull_request (see pipeline-rust's README)."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.head_ref }}
+          # Empty: the event's commit (a PR's merge commit, which works for forks).
+          # Under pull_request_target, the PR head SHA, only for a PR from the calling
+          # repository (github.repository): a fork's PR fails the step above.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
@@ -245,12 +256,23 @@ jobs:
           app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
 
+      - name: Refuse a fork's PR under pull_request_target
+        # Fail, not skip: a skipped job counts as passing a required check. The
+        # fork's code must not run with the caller's secrets and token, and checking
+        # the base branch instead would pass without testing the PR.
+        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::A fork's pull request cannot be checked under pull_request_target: call these workflows from pull_request (see pipeline-rust's README)."
+          exit 1
       # The bot token is not left in .git/config: only the tag push gets it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app-token.outputs.token || github.token }}
           fetch-depth: 0
-          ref: ${{ github.head_ref }}
+          # Empty: the event's commit (a PR's merge commit, which works for forks).
+          # Under pull_request_target, the PR head SHA, only for a PR from the calling
+          # repository (github.repository): a fork's PR fails the step above.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       # The verify job ran dependency build scripts, so its outputs are checked,
@@ -266,7 +288,7 @@ jobs:
             exit 1
           fi
           if [ "${head}" != "${VERIFIED_SHA}" ]; then
-            echo "::error::checked out ${head}, but the verify job built ${VERIFIED_SHA}; the branch moved: re-run all jobs, not only the failed one"
+            echo "::error::checked out ${head}, but the verify job reported ${VERIFIED_SHA}: both checkouts take the run's own commit, so its output does not match this run; investigate before re-running"
             exit 1
           fi
           # On main this job can publish: the commit must be the run's own.

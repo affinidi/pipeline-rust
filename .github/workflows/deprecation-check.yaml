@@ -26,10 +26,21 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      - name: Refuse a fork's PR under pull_request_target
+        # Fail, not skip: a skipped job counts as passing a required check. The
+        # fork's code must not run with the caller's secrets and token, and checking
+        # the base branch instead would pass without testing the PR.
+        if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::A fork's pull request cannot be checked under pull_request_target: call these workflows from pull_request (see pipeline-rust's README)."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.head_ref }}
+          # Empty: the event's commit (a PR's merge commit, which works for forks).
+          # Under pull_request_target, the PR head SHA, only for a PR from the calling
+          # repository (github.repository): a fork's PR fails the step above.
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha || '' }}
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: ${{ inputs.toolchain }}
@@ -49,37 +60,54 @@ jobs:
           deprecations=$(echo "$output" | grep -iE "warning.*deprecat" || true)
 
           if [ -n "$deprecations" ]; then
-            echo "found=true" >> $GITHUB_OUTPUT
-            # Escape for multiline output
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            # A random delimiter: the warnings come from the PR's code, so a
+            # fixed one could end the value early and add outputs.
+            delim="EOF_$(openssl rand -hex 16)"
             {
-              echo 'warnings<<EOF'
+              echo "warnings<<${delim}"
               echo "$deprecations"
-              echo 'EOF'
-            } >> $GITHUB_OUTPUT
+              echo "${delim}"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo '## Deprecation warnings'
+              echo '```'
+              echo "$deprecations"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "found=false" >> $GITHUB_OUTPUT
+            echo "found=false" >> "$GITHUB_OUTPUT"
           fi
+      # Informational, so it never fails the job. Only on a PR from the calling
+      # repository: a fork's PR (and a push) has no PR to comment on with a
+      # write token; the warnings are in the job summary either way.
       - name: Comment on PR
-        if: steps.deprecations.outputs.found == 'true'
+        if: >-
+          steps.deprecations.outputs.found == 'true' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          # Through env, not an expression in the script: the PR controls compiler output.
+          WARNINGS: ${{ steps.deprecations.outputs.warnings }}
         run: |
           # Check if we already commented (avoid spam on re-runs)
-          existing=$(gh pr view ${{ github.event.pull_request.number }} --comments --json comments \
+          existing=$(gh pr view "$PR" --comments --json comments \
             -q '.comments[] | select(.body | contains("## Deprecation Warnings")) | .id' | head -1)
+          if [ -n "$existing" ]; then
+            echo "Deprecation comment already exists, skipping"
+            exit 0
+          fi
 
           body="## Deprecation Warnings
 
           The following deprecation warnings were found. These are informational and don't block the PR.
 
           \`\`\`
-          ${{ steps.deprecations.outputs.warnings }}
+          ${WARNINGS}
           \`\`\`
 
           Consider addressing these in a future PR."
-
-          if [ -n "$existing" ]; then
-            echo "Deprecation comment already exists, skipping"
-          else
-            gh pr comment ${{ github.event.pull_request.number }} --body "$body"
-          fi
+          gh pr comment "$PR" --body "$body"
