@@ -115,13 +115,14 @@ jobs:
       ubuntu-rust-deps: ${{ inputs.ubuntu-rust-deps }}
       runs-on: ${{ inputs.runs-on }}
 
-  # Decides whether the Snyk scan can run. A run that gets no
-  # SNYK_SCANNER_TOKEN (a pull request the caller passes no secrets to, a
-  # fork, Dependabot) skips the scan with a warning instead of failing at the
-  # Snyk sign-in, which says nothing about the code. On a protected branch or
-  # tag the token is required, so a missing one still fails. The audit job
-  # runs cargo audit on every run either way. Secrets cannot be read in a
-  # job-level `if`, hence this small job; it checks out nothing.
+  # Decides whether the Snyk scan can run. On a pull request that gets no
+  # SNYK_SCANNER_TOKEN (a fork, or a caller that passes no secrets to pull
+  # requests), the scan is skipped with a warning instead of failing at the
+  # Snyk sign-in, which says nothing about the code. Every other run needs
+  # the token: a push, tag, schedule or manual run without it fails, and so
+  # does a run on a protected ref. The audit job runs cargo audit on every
+  # run either way. Secrets cannot be read in a job-level `if`, hence this
+  # small job; it checks out nothing.
   snyk-token:
     # Not on Dependabot's runs of the events listed below: on those, GitHub
     # gives the workflow only the repository's Dependabot secrets, so
@@ -150,14 +151,15 @@ jobs:
         env:
           SNYK_SCANNER_TOKEN: ${{ secrets.SNYK_SCANNER_TOKEN }}
           REF_PROTECTED: ${{ github.ref_protected }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -n "${SNYK_SCANNER_TOKEN}" ]; then
             echo "present=true" >> "${GITHUB_OUTPUT}"
-          elif [ "${REF_PROTECTED}" = "true" ]; then
-            echo "::error title=Snyk token missing::SNYK_SCANNER_TOKEN is empty on a protected ref. Pass it to this workflow."
+          elif [ "${EVENT_NAME}" != "pull_request" ] || [ "${REF_PROTECTED}" = "true" ]; then
+            echo "::error title=Snyk token missing::SNYK_SCANNER_TOKEN is empty on a ${EVENT_NAME} run. Only a pull request may skip the Snyk scan. Pass the token to this workflow."
             exit 1
           else
-            echo "::warning title=Snyk scan skipped::SNYK_SCANNER_TOKEN is not available to this run, so the Snyk scan is skipped. It runs on protected branches and tags."
+            echo "::warning title=Snyk scan skipped::SNYK_SCANNER_TOKEN is not available to this pull request run, so the Snyk scan is skipped. Push, tag and scheduled runs still need it."
             echo "present=false" >> "${GITHUB_OUTPUT}"
           fi
 

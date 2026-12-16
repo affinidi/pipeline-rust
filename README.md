@@ -23,9 +23,13 @@ jobs:
       auditIgnore: "RUSTSEC-2022-0040,RUSTSEC-2023-0071,RUSTSEC-2024-0373"
 ```
 
-A PR from a fork gets no secrets, so on one `rust-scan` runs without the Snyk
-secrets it needs (`SNYK_SCANNER_TOKEN`, `SNYK_SCANNER_REGION`,
-`SNYK_GLOBAL_POLICY`); a maintainer reviews such a PR without that scan.
+A pull request that gets no `SNYK_SCANNER_TOKEN` (a fork, or a caller that
+passes no secrets to pull requests) skips `rust-scan` with a warning, and
+Dependabot's runs skip it too; `audit` still runs. A maintainer reviews such a
+PR without the Snyk scan. Any other run without the token fails: push, tag,
+schedule and manual runs need it. A skipped `rust-scan` reports as successful
+under the caller's `<caller job> / rust-scan` check, so a ruleset should
+require that name, not the inner scanner job's, or skipped PRs wait forever.
 
 2. add file to `.github/workflows/release.yaml`
 
