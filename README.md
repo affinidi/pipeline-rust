@@ -29,9 +29,15 @@ secrets it needs (`SNYK_SCANNER_TOKEN`, `SNYK_SCANNER_REGION`,
 
 The jobs check out the commit the event names: on `pull_request`, the PR's
 merge commit, from a fork too. Under `pull_request_target` (blocked by default
-on public repositories) they check out the PR head only for a PR from the same
-repository; a fork's PR gets the base branch, because its code would otherwise
-run with your secrets. Call these workflows from `pull_request`.
+on public repositories) they check out the PR head only for a PR from the
+calling repository, and fail on a fork's PR: its code would otherwise run with
+your secrets and `GITHUB_TOKEN`, and checking the base branch instead would
+pass without testing it. Call these workflows from `pull_request`. If you
+copied this README's earlier example, which used `pull_request_target`,
+switch to `pull_request`.
+
+The jobs come from the same pipeline-rust commit as the workflow you pin, so
+`@<commit>` covers all of them.
 
 2. add file to `.github/workflows/release.yaml`
 

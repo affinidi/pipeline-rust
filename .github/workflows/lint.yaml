@@ -27,6 +27,17 @@ jobs:
           enable-cache: false
       - name: Workflows (actionlint, with shellcheck on run blocks)
         run: uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint
+      # A caller's @<commit> pin must cover the nested jobs, and a job must test
+      # the commit the event names (README, "How to use"). Either pattern undoes it.
+      - name: Workflows (no head_ref checkout, no nested workflow at a moving ref)
+        run: |
+          set -euo pipefail
+          bad=$(grep -nE 'ref: \$\{\{ *github\.head_ref *\}\}|uses: affinidi/pipeline-rust/\.github/workflows/[^@ ]+@' .github/workflows/*.yaml || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Check out the event's commit, not github.head_ref, and call this repository's workflows as ./.github/workflows/...:"
+            echo "$bad"
+            exit 1
+          fi
       - name: Example workflows (actionlint)
         run: uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint examples/release-branches/*.yml
       - name: Composite actions (shellcheck on bash run blocks)
