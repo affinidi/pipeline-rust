@@ -27,6 +27,10 @@ jobs:
           enable-cache: false
       - name: Workflows (actionlint, with shellcheck on run blocks)
         run: uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint
+      - name: Example workflows (actionlint)
+        run: uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint examples/release-branches/*.yml
+      - name: Composite actions (shellcheck on bash run blocks)
+        run: uv run --no-project --python 3.12 --with pyyaml==6.0.2 --with shellcheck-py==0.11.0.1 python scripts/shellcheck-actions.py
       - name: Shell scripts (shellcheck)
         run: git ls-files -z '*.sh' | xargs -0 -r uvx --from shellcheck-py==0.11.0.1 shellcheck
       - name: YAML (yamllint)

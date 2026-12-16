@@ -90,6 +90,23 @@ jobs:
   # runs cargo audit on every run either way. Secrets cannot be read in a
   # job-level `if`, hence this small job; it checks out nothing.
   snyk-token:
+    # Not on Dependabot's runs of the events listed below: on those, GitHub
+    # gives the workflow only the repository's Dependabot secrets, so
+    # SNYK_SCANNER_TOKEN is empty and the scanner fails at its auth step.
+    # That failure says nothing about the code and fails every dependency PR.
+    # On any other event, pull_request_target and schedule included,
+    # Dependabot's runs get the Actions secrets and still scan; a
+    # pull_request_target run into a branch Dependabot created is the one
+    # exception, and fails loudly rather than skipping. `github` here is the
+    # caller's context, so this applies to every caller. Runs started by
+    # anyone else still scan; a re-run of a Dependabot run keeps its actor
+    # and its secrets, so it stays skipped. Accepted risk: on those events
+    # Snyk does not see a dependency update before it merges. `audit`
+    # (RustSec advisories) still runs on the PR; on main the update is
+    # scanned only by the caller's own push or scheduled run, and
+    # release.yaml's rust-scan still gates a release.
+    # rust-scan needs this job, so it is skipped with it.
+    if: ${{ !(github.actor == 'dependabot[bot]' && contains(fromJSON('["pull_request","pull_request_review","pull_request_review_comment","push","create","deployment","deployment_status"]'), github.event_name)) }}
     runs-on: ubuntu-24.04
     permissions: {}
     outputs:

@@ -7,7 +7,7 @@ examples release `0.4`.
 |---|---|---|
 | Cut `release/0.4` | admin or maintainer | Actions → **Cut a release** |
 | Next rc, GA or patch | anyone with write access opens it; review merges it | Actions → **Prepare a release** |
-| Backport a fix | anyone who can label PRs | label the merged PR `backport release/0.4` |
+| Backport a fix | anyone who can label PRs (a fork's PR labelled after merging: write access) | label the PR `backport release/0.4` |
 
 Every step opens a PR, and merging it is what takes effect.
 
@@ -86,11 +86,18 @@ The prep refuses:
 ## Backport a fix
 
 1. Merge the fix into `main`.
-2. Label the merged PR `backport release/0.4`, one label per release branch.
+2. Label the PR `backport release/0.4`, one label per release branch.
    A `backport-<pr>-to-release/0.4` PR opens. If the cherry-pick conflicts, it
    opens as a draft with the conflict committed: resolve it on that branch.
    A conflict in `CHANGELOG.md` is expected; drop that hunk, since a patch's
    changelog comes from commit subjects.
+   The label can go on before or after the merge: the backport runs on `main`
+   either way. It cannot start by itself for a fork's PR labelled after the
+   merge, nor for a PR merged before the repository adopted this workflow:
+   someone with write access runs Actions → **Backport** → Run workflow from
+   `main` with `pr`, or `gh workflow run backport.yml --ref main -f pr=<number>`.
+   Each run backports every backport label on the PR; a branch that already
+   has the fix, or an open backport PR, is skipped.
 3. Review and merge the backport, then prepare an `rc` or `patch`.
 
 Only when the code no longer exists on `main` does a fix go straight into

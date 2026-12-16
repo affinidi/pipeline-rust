@@ -10,7 +10,7 @@ pipeline for Affinidi rust projects
 name: checks
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - synchronize
@@ -22,6 +22,10 @@ jobs:
     with:
       auditIgnore: "RUSTSEC-2022-0040,RUSTSEC-2023-0071,RUSTSEC-2024-0373"
 ```
+
+A PR from a fork gets no secrets, so on one `rust-scan` runs without the Snyk
+secrets it needs (`SNYK_SCANNER_TOKEN`, `SNYK_SCANNER_REGION`,
+`SNYK_GLOBAL_POLICY`); a maintainer reviews such a PR without that scan.
 
 2. add file to `.github/workflows/release.yaml`
 
@@ -175,13 +179,13 @@ publishes it. `main` keeps the release's changelog under
 `## 0.4.0 (date)`, the same as the release branch's. The other actions keep the flow honest: `release-guards`
 (lockstep versions, CHANGELOG.md and RELEASE agree), `release-branch-rules`
 (fixes reach a release branch by backport, only the tooling moves versions),
-`release-backport`, `release-nightly` (cuts come from the newest fully green
+`release-backport` with `release-backport-find`, `release-nightly` (cuts come from the newest fully green
 `main`) and `release-dco`.
 
 They are composite actions under `.github/actions/release-*`; each checks out
 the repository itself. The scripts they run are in `scripts/release-branch`
 and come with the action at the ref you pin, so nothing is copied into your
-repository. They need Python 3.11 or later on the runner.
+repository: the copied workflows only wire the actions together. They need Python 3.11 or later on the runner.
 
 `release-publish` uses crates.io Trusted Publishing only. It verify-builds
 each crate, then mints a token for that crate alone, uploads and revokes it,
@@ -206,6 +210,8 @@ maintain role, so not everyone who may run a workflow can cut.
 
 Copy the workflows in [`examples/release-branches`](examples/release-branches)
 to `.github/workflows/` and pin every `@<commit>` to one pipeline-rust commit.
+Keep `backport.yml` under that name: it starts itself by name for a label
+added after the merge.
 
 The workspace needs one version for every crate (`version.workspace = true`,
 and internal dependencies requiring exactly it), a `CHANGELOG.md` with an

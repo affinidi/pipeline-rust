@@ -1,7 +1,13 @@
 # Cherry-picks a merged PR labelled `backport release/<major.minor>` onto that
 # release branch as a new PR. A cherry-pick that conflicts still opens a PR, as
-# a draft carrying the conflict. Call it on pull_request_target with types
-# closed and labeled; it checks out no PR code to run.
+# a draft carrying the conflict. It checks out no PR code to run.
+#
+# Call it from a run on the default branch and pass `source-pr-number`: GitHub
+# blocks `pull_request_target` on public repositories by default since
+# 2026-12-02 (https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target),
+# so examples/release-branches/backport.yml runs on push to main and finds the
+# merged PR with release-backport-find. Without `source-pr-number` the PR comes from
+# the event payload, as before (a `pull_request_target` caller).
 #
 # token opens the PR. One opened with GITHUB_TOKEN runs no CI, so pass a
 # GitHub App token with contents and pull-requests write: release-branch-rules
@@ -13,6 +19,10 @@ inputs:
   token:
     description: "Token that pushes the backport branch and opens the PR."
     required: true
+  source-pr-number:
+    description: "Number of the merged PR to backport. Empty: the PR in the event payload."
+    required: false
+    default: ''
   pull-description:
     # korthout/backport-action placeholders apply, ${pull_description} among them.
     description: "Body of the backport PR."
@@ -38,6 +48,7 @@ runs:
     - uses: korthout/backport-action@8560fb503c275d433c56f05a2f64850093baa9f7 # v4.7.0
       with:
         github_token: ${{ inputs.token }}
+        source_pr_number: ${{ inputs.source-pr-number }}
         label_pattern: '^backport (release/\d+\.\d+)$'
         pull_title: '${pull_title}'
         pull_description: ${{ inputs.pull-description }}

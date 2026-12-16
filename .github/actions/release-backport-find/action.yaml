@@ -1,0 +1,73 @@
+# Finds the merged PR a Backport run is about and whether it asks for a
+# backport, for examples/release-branches/backport.yml's `find` job. That job
+# holds no secrets: it decides whether the `backport` job, which enters the
+# `release` environment and mints the release bot's token, runs at all.
+#
+# On a push to main the PR is the one the pushed commit was merged from. The
+# commit-to-PR index can trail the push by a few seconds, so an empty answer is
+# retried before giving up; a miss ends in a notice, never silently. On a
+# workflow_dispatch the PR is `pr`, which must be a PR merged into main.
+#
+# Output `pr` is the PR number, normalised, when it carries at least one
+# `backport release/<major.minor>` label, and empty otherwise.
+name: Find the PR to backport
+description: Find the merged PR behind a push to main (or given by number) and check it carries a backport label.
+
+inputs:
+  pr:
+    description: "Number of the merged PR (workflow_dispatch). Empty: the PR the pushed commit came from."
+    required: false
+    default: ''
+  token:
+    description: "Token that reads pull requests (pull-requests read)."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  pr:
+    description: "The PR to backport, or empty when there is nothing to backport."
+    value: ${{ steps.find.outputs.pr }}
+
+runs:
+  using: composite
+  steps:
+    - id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        GH_REPO: ${{ github.repository }}
+        SHA: ${{ github.sha }}
+        INPUT_PR: ${{ inputs.pr }}
+      run: |
+        set -euo pipefail
+        if [ -z "${INPUT_PR}" ]; then
+          pr=""
+          for attempt in 1 2 3 4; do
+            pr=$(gh api "repos/${GH_REPO}/commits/${SHA}/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+            [ -n "${pr}" ] && break
+            [ "${attempt}" -lt 4 ] && sleep 10
+          done
+          if [ -z "${pr}" ]; then
+            echo "::notice::No PR merged into main found for ${SHA}: nothing to backport. To backport a PR, run this workflow by hand with its number."
+            exit 0
+          fi
+        else
+          [[ "${INPUT_PR}" =~ ^[0-9]+$ ]] || { echo "::error::pr must be a PR number"; exit 1; }
+          pr=$((10#${INPUT_PR}))
+          read -r merged base < <(gh pr view "${pr}" --json mergedAt,baseRefName \
+            --jq '(.mergedAt != null | tostring) + " " + .baseRefName')
+          if [ "${merged}" != true ] || [ "${base}" != main ]; then
+            echo "::error::#${pr} is not a PR merged into main"
+            exit 1
+          fi
+        fi
+        # Same pattern as release-backport's label_pattern.
+        n=$(gh pr view "${pr}" --json labels \
+          --jq '[.labels[].name | select(test("^backport release/[0-9]+\\.[0-9]+$"))] | length')
+        if [ "${n}" -eq 0 ]; then
+          echo "#${pr} has no backport label: nothing to backport."
+          exit 0
+        fi
+        echo "#${pr}: ${n} backport label(s)"
+        echo "pr=${pr}" >> "${GITHUB_OUTPUT}"
