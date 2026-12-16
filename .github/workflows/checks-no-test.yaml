@@ -48,19 +48,22 @@ on:
         description: Snyk policy for the security scan
         required: false
 
+# The jobs call their workflows as ./.github/workflows/…, so they run from the
+# same commit as this file: a caller's @<commit> pin covers them too (with
+# @main they ran whatever was on main, whatever the caller pinned).
 jobs:
   audit:
-    uses: affinidi/pipeline-rust/.github/workflows/audit.yaml@main
+    uses: ./.github/workflows/audit.yaml
     with:
       auditIgnore: ${{ inputs.auditIgnore }}
 
   cargo-deny:
-    uses: affinidi/pipeline-rust/.github/workflows/cargo-deny.yaml@main
+    uses: ./.github/workflows/cargo-deny.yaml
     with:
       cargoDenyRustVersion: ${{ inputs.cargoDenyRustVersion }}
 
   check:
-    uses: affinidi/pipeline-rust/.github/workflows/cargo-check.yaml@main
+    uses: ./.github/workflows/cargo-check.yaml
     with:
       toolchain: ${{ inputs.toolchain }}
       rustflags: ${{ inputs.rustflags }}
@@ -68,14 +71,14 @@ jobs:
       runs-on: ${{ inputs.runs-on }}
 
   fmt:
-    uses: affinidi/pipeline-rust/.github/workflows/fmt.yaml@main
+    uses: ./.github/workflows/fmt.yaml
     with:
       toolchain: ${{ inputs.toolchain }}
       rustflags: ${{ inputs.rustflags }}
       ubuntu-rust-deps: ${{ inputs.ubuntu-rust-deps }}
 
   clippy:
-    uses: affinidi/pipeline-rust/.github/workflows/clippy.yaml@main
+    uses: ./.github/workflows/clippy.yaml
     with:
       toolchain: ${{ inputs.toolchain }}
       rustflags: ${{ inputs.rustflags }}
@@ -112,7 +115,7 @@ jobs:
 
   verify-publish:
     if: ${{ inputs.verifyPublish }}
-    uses: affinidi/pipeline-rust/.github/workflows/verify-publish.yaml@main
+    uses: ./.github/workflows/verify-publish.yaml
     with:
       toolchain: ${{ inputs.toolchain }}
       rustflags: ${{ inputs.rustflags }}
@@ -121,7 +124,7 @@ jobs:
 
   deprecation-check:
     if: ${{ inputs.deprecationCheck }}
-    uses: affinidi/pipeline-rust/.github/workflows/deprecation-check.yaml@main
+    uses: ./.github/workflows/deprecation-check.yaml
     with:
       toolchain: ${{ inputs.toolchain }}
       rustflags: ${{ inputs.rustflags }}
