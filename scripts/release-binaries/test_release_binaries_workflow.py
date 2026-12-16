@@ -96,10 +96,13 @@ class BuildProvenance(unittest.TestCase):
         self.assertEqual(len(steps), 1)
         step = steps[0]
         self.assertRegex(step["uses"], PINNED_ACTION)
-        self.assertEqual(step["with"]["subject-path"], "dist/*.tar.gz")
+        # Exactly the paths the check wrote, never a glob over the download folder.
+        self.assertEqual(step["with"]["subject-path"], "${{ steps.archives.outputs.paths }}")
         self.assertEqual(step.get("if"), GRANTED)
         downloads = [s for s in attest["steps"] if str(s.get("uses", "")).startswith("actions/download-artifact@")]
         self.assertEqual([s.get("if") for s in downloads], [GRANTED])
+        # Each artifact keeps its own folder, so another artifact cannot overwrite a built archive.
+        self.assertNotIn("merge-multiple", downloads[0]["with"])
 
     def test_release_is_published_after_the_attestation(self):
         self.assertIn("attest", needs(self.jobs["release"]))
@@ -141,30 +144,46 @@ class BuildProvenance(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
 
     def test_only_the_archives_this_run_built_are_attested(self):
-        check = self.attest_step("Check that the archives are the ones this run built")
+        check = self.attest_step("archives")
         self.assertEqual(check.get("if"), GRANTED)
-        names = [step.get("name") or step.get("uses") for step in self.attest_job()["steps"]]
-        attest_at = next(i for i, step in enumerate(self.attest_job()["steps"]) if step.get("id") == "attest")
-        self.assertLess(names.index(check["name"]), attest_at, "the check runs before the attestation")
+        steps = self.attest_job()["steps"]
+        check_at = next(i for i, step in enumerate(steps) if step.get("id") == "archives")
+        attest_at = next(i for i, step in enumerate(steps) if step.get("id") == "attest")
+        self.assertLess(check_at, attest_at, "the check runs before the attestation")
         targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
-        built = [f"my-cli-1.4.0-{target}.tar.gz" for target in targets]
+        # The download puts each artifact in its own folder, named after the artifact.
+        built = [f"my-cli-{target}/my-cli-1.4.0-{target}.tar.gz" for target in targets]
         env = {"BINARY": "my-cli", "TARGETS": json.dumps(targets), "TAG": "v1.4.0"}
         cases = [
-            (built, 0),
-            (built + ["my-cli-agent-1.4.0-x86_64-unknown-linux-gnu.tar.gz"], 1),
-            (built[:1], 1),
-            ([], 1),
-            ([name.replace("1.4.0", "1.3.9") for name in built], 1),
+            ("the built archives", built, [], 0),
+            # Another artifact whose name starts the same and holds a same-named archive.
+            ("a substitute in another artifact", built + ["my-cli-extra/my-cli-1.4.0-x86_64-unknown-linux-gnu.tar.gz"], [], 1),
+            ("another binary's archive", built + ["my-cli-agent-x86_64-unknown-linux-gnu/my-cli-agent-1.4.0-x86_64-unknown-linux-gnu.tar.gz"], [], 1),
+            ("a hidden file next to an archive", built + ["my-cli-x86_64-unknown-linux-gnu/.x.tar.gz"], [], 1),
+            ("a missing target", built[:1], [], 1),
+            ("nothing downloaded", [], [], 1),
+            ("another version", [name.replace("1.4.0", "1.3.9") for name in built], [], 1),
+            ("an archive that is a link", built[1:], built[:1], 1),
         ]
-        for files, status in cases:
-            with self.subTest(files=files), tempfile.TemporaryDirectory() as workspace:
-                (pathlib.Path(workspace) / "dist").mkdir()
+        for case, files, links, status in cases:
+            with self.subTest(case), tempfile.TemporaryDirectory() as workspace:
+                dist = pathlib.Path(workspace) / "dist"
+                dist.mkdir()
                 for name in files:
-                    (pathlib.Path(workspace) / "dist" / name).write_bytes(b"archive")
-                result, _ = run_step(check, env, cwd=workspace)
+                    (dist / name).parent.mkdir(parents=True, exist_ok=True)
+                    (dist / name).write_bytes(b"archive")
+                for name in links:
+                    (dist / name).parent.mkdir(parents=True, exist_ok=True)
+                    (dist / name).symlink_to(pathlib.Path(workspace) / "elsewhere.tar.gz")
+                result, written = run_step(check, env, cwd=workspace)
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 if status:
                     self.assertIn("::error title=Unexpected archives::", result.stdout)
+                else:
+                    lines = written.splitlines()
+                    self.assertEqual(lines[1:-1], [f"dist/{name}" for name in built])
+                    self.assertTrue(lines[0].startswith("paths<<"), written)
+                    self.assertEqual(lines[-1], lines[0].removeprefix("paths<<"))
 
     def test_a_failed_attestation_says_which_permissions_it_needs(self):
         explain = self.attest_step("Explain a failed attestation")

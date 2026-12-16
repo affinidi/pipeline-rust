@@ -167,7 +167,13 @@ attest job signs a [SLSA build provenance](https://slsa.dev/spec/v1.0/provenance
 attestation for each archive with `actions/attest`, before the release is
 published. The signature is keyless: a short-lived Sigstore certificate bound to
 this workflow. If the attestation fails, nothing is published. Only the archives
-this run built are signed: exactly one per target, or the attestation fails.
+this run built are signed, by exact path: one per target, each in its own
+artifact folder. Any other file that the `<binary>-*` download brings in, hidden
+files included, fails the attestation. What it cannot catch: another job in the
+calling workflow that uploads an artifact under the same name, replacing it
+(`overwrite: true`), before the attest job runs. The attestation shows that an
+archive came from this workflow run, not which job wrote it, so keep the jobs
+that share a tag run with this workflow trusted.
 
 The attest job has no `permissions` block, so it inherits the calling job's
 whole grant, `contents: write` included. It runs only fixed shell steps and
