@@ -27,6 +27,12 @@ A PR from a fork gets no secrets, so on one `rust-scan` runs without the Snyk
 secrets it needs (`SNYK_SCANNER_TOKEN`, `SNYK_SCANNER_REGION`,
 `SNYK_GLOBAL_POLICY`); a maintainer reviews such a PR without that scan.
 
+The jobs check out the commit the event names: on `pull_request`, the PR's
+merge commit, from a fork too. Under `pull_request_target` (blocked by default
+on public repositories) they check out the PR head only for a PR from the same
+repository; a fork's PR gets the base branch, because its code would otherwise
+run with your secrets. Call these workflows from `pull_request`.
+
 2. add file to `.github/workflows/release.yaml`
 
 ```yaml
