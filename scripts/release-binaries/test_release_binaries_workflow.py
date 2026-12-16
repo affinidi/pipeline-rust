@@ -157,8 +157,18 @@ class BuildProvenance(unittest.TestCase):
         cases = [
             ("the built archives", built, [], 0),
             # Another artifact whose name starts the same and holds a same-named archive.
-            ("a substitute in another artifact", built + ["my-cli-extra/my-cli-1.4.0-x86_64-unknown-linux-gnu.tar.gz"], [], 1),
-            ("another binary's archive", built + ["my-cli-agent-x86_64-unknown-linux-gnu/my-cli-agent-1.4.0-x86_64-unknown-linux-gnu.tar.gz"], [], 1),
+            (
+                "a substitute in another artifact",
+                built + ["my-cli-extra/my-cli-1.4.0-x86_64-unknown-linux-gnu.tar.gz"],
+                [],
+                1,
+            ),
+            (
+                "another binary's archive",
+                built + ["my-cli-agent-x86_64-unknown-linux-gnu/my-cli-agent-1.4.0-x86_64-unknown-linux-gnu.tar.gz"],
+                [],
+                1,
+            ),
             ("a hidden file next to an archive", built + ["my-cli-x86_64-unknown-linux-gnu/.x.tar.gz"], [], 1),
             ("a missing target", built[:1], [], 1),
             ("nothing downloaded", [], [], 1),
